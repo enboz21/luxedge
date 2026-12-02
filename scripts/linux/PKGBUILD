@@ -1,0 +1,24 @@
+pkgname=luxedge
+pkgver=${LUXEDGE_PACKAGE_VERSION:?}
+pkgrel=1
+pkgdesc='Screen-synchronized Wemos LED lighting for GNOME Wayland'
+arch=('x86_64')
+url='https://github.com/enboz/luxedge'
+license=('custom')
+depends=('electron43' 'python' 'python-numpy' 'python-pillow' 'python-gobject'
+         'iproute2' 'pipewire' 'wireplumber' 'xdg-desktop-portal-gnome'
+         'gstreamer' 'gst-plugins-base' 'gst-plugin-pipewire' 'libadwaita')
+options=('!debug' '!strip')
+
+package() {
+    install -d "$pkgdir/usr/lib/luxedge" "$pkgdir/usr/bin"
+    cp -R "$LUXEDGE_PACKAGE_ROOT/app" "$pkgdir/usr/lib/luxedge/"
+    install -m 755 "$LUXEDGE_PACKAGE_ROOT/luxedge" "$pkgdir/usr/lib/luxedge/"
+    ln -s ../lib/luxedge/luxedge "$pkgdir/usr/bin/luxedge"
+    install -Dm644 "$LUXEDGE_PACKAGE_ROOT/com.luxedge.app.desktop" "$pkgdir/usr/share/applications/com.luxedge.app.desktop"
+    install -Dm644 "$LUXEDGE_PACKAGE_ROOT/luxedge.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.luxedge.app.png"
+    install -Dm644 "$LUXEDGE_PACKAGE_ROOT/LICENSE" "$pkgdir/usr/share/licenses/luxedge/LICENSE"
+    local extension="$pkgdir/usr/share/gnome-shell/extensions/luxedge-fullscreen@enboz21.github.com"
+    install -d "$extension"
+    install -m 644 "$LUXEDGE_PACKAGE_ROOT/gnome-extension/"{metadata.json,extension.js} "$extension/"
+}

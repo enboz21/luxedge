@@ -1,0 +1,6 @@
+{
+  "uuid": "luxedge-fullscreen@enboz21.github.com",
+  "name": "LuxEdge Tam Ekran Algılama",
+  "description": "Reports which GNOME monitors are fullscreen for LuxEdge Ambilight.",
+  "shell-version": ["51"]
+}

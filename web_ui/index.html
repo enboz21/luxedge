@@ -58,7 +58,7 @@
                 </button>
             </nav>
             <div class="sidebar-footer">
-                <div class="sidebar-version" id="app-version">Sürüm 1.7.4</div>
+                <div class="sidebar-version" id="app-version">Sürüm 1.8.0</div>
             </div>
         </aside>
 
@@ -74,6 +74,13 @@
                 </div>
             </header>
             <div id="version-warning" class="banner hidden"></div>
+            <div id="capture-panel" class="banner hidden">
+                <div class="row">
+                    <span id="capture-message" role="status"></span>
+                    <button type="button" class="btn btn-ghost btn-sm hidden" id="capture-retry">Ekran paylaşımını yeniden başlat</button>
+                </div>
+                <ul id="capture-paused-devices" class="hidden"></ul>
+            </div>
 
             <!-- GENEL BAKIŞ -->
             <section class="page active" data-page="overview">
@@ -173,7 +180,7 @@
                             <div class="field">
                                 <div class="label-row"><label for="fullscreen_max_brightness">Tam ekranda en yüksek parlaklık</label><span class="muted"><span id="fullscreen_max_brightness_val">255</span> · <span id="estimated_amper_val">0.0 A</span></span></div>
                                 <input type="range" id="fullscreen_max_brightness" min="30" max="255" value="255">
-                                <p class="hint">Oyun veya video tam ekrandayken uygulanır. Akım tahmini tüm LED'lerin beyaz yanması içindir.</p>
+                                <p id="ambilight-brightness-help" class="hint">Oyun veya video tam ekrandayken uygulanır. Akım tahmini tüm LED'lerin beyaz yanması içindir.</p>
                             </div>
                             <div class="field">
                                 <div class="label-row"><label for="target_fps">Hedef kare hızı</label><span class="muted" id="target_fps_val">60 FPS</span></div>
@@ -184,11 +191,13 @@
 
                         <div class="card">
                             <div class="card-head"><h2>Bekleme modu</h2></div>
+                            <p id="wayland-fullscreen-note" class="hint hidden">Bekleme modu için GNOME tam ekran algılamasını etkinleştir.</p>
+                            <button id="enable-fullscreen-detection" type="button" class="btn btn-ghost btn-sm hidden">Tam ekran algılamasını etkinleştir</button>
                             <label class="switch-row">
                                 <span>Tam ekran uygulama yokken sabit renk göster</span>
                                 <span class="switch"><input type="checkbox" id="idle_mode"><span class="switch-track"></span></span>
                             </label>
-                            <label class="switch-row">
+                            <label class="switch-row" id="windows-idle-color">
                                 <span>Windows tema rengini kullan</span>
                                 <span class="switch"><input type="checkbox" id="idle_use_windows_color"><span class="switch-track"></span></span>
                             </label>
@@ -294,6 +303,7 @@
 
                         <div class="actions">
                             <button class="btn btn-primary" id="save-device-button" onclick="saveDevice()">Kaydet</button>
+                            <button class="btn btn-ghost hidden" id="use-main-wemos" onclick="useMainWemos()">Ana Wemos olarak kullan</button>
                             <button class="btn btn-ghost" id="apply-device-button" onclick="applyDevice()">Wemos'a uygula</button>
                             <div class="spacer"></div>
                             <button class="btn btn-danger hidden" id="delete-device-button" onclick="deleteSelectedDevice()">Sil</button>
@@ -396,7 +406,7 @@
                             <button class="btn btn-ghost btn-sm" onclick="downloadLogs()">İndir</button>
                         </div>
                     </div>
-                    <details class="windows-diagnostics" open>
+                    <details class="windows-diagnostics" id="windows-diagnostics-panel" open>
                         <summary>Windows ağ tanılaması</summary>
                         <p class="hint" id="windows-diagnostics-sources">Windows kaynakları kontrol ediliyor…</p>
                         <dl class="windows-diagnostics-audit">
@@ -413,6 +423,13 @@
                             <p class="hint" id="windows-diagnostics-state" role="status">Oturum durumu sorgulanıyor…</p>
                             <button class="btn btn-ghost btn-sm" id="windows-diagnostics-stop" onclick="changeWindowsDiagnostics('stop')" disabled>Oturumu bitir</button>
                             <button class="btn btn-ghost btn-sm" id="windows-diagnostics-start" onclick="changeWindowsDiagnostics('start')" disabled>Oturumu başlat</button>
+                        </div>
+                    </details>
+                    <details class="hidden" id="linux-diagnostics-panel">
+                        <summary>Linux ağ tanılaması</summary>
+                        <div class="row">
+                            <button type="button" class="btn btn-ghost btn-sm" id="linux-network-test">Ana Wemos bağlantısını test et</button>
+                            <p class="hint" id="linux-network-result" role="status">UDP ve HTTP yanıtlarını ve kullanılan ağ yolunu kontrol eder.</p>
                         </div>
                     </details>
                     <div class="row log-live-file">
@@ -493,19 +510,20 @@
                         <label class="switch-row">
                             <span>
                                 <span class="block">Bilgisayar açıldığında otomatik başlat</span>
-                                <span class="hint">LuxEdge tepside çalışır ve ambilight'ı başlatır.</span>
+                                <span class="hint" id="autostart-hint">LuxEdge tepside çalışır ve ambilight'ı başlatır.</span>
                             </span>
                             <span class="switch"><input type="checkbox" id="autostart_toggle"><span class="switch-track"></span></span>
                         </label>
                     </div>
                     <div class="card">
                         <div class="card-head"><h2>Uygulama</h2></div>
-                        <div class="kv"><span class="kv-label">Arayüz sürümü</span><span class="kv-value">1.7.4</span></div>
+                        <div class="kv"><span class="kv-label">Arayüz sürümü</span><span class="kv-value">1.8.0</span></div>
                         <div class="kv"><span class="kv-label">Arka plan hizmeti</span><span class="kv-value" id="backend-version">-</span></div>
-                        <div class="kv"><span class="kv-label">Ayar dosyası</span><span class="kv-value">%APPDATA%\LuxEdge\ambilight_config.json</span></div>
-                        <div class="kv"><span class="kv-label">Günlük klasörü</span><span class="kv-value">%APPDATA%\LuxEdge</span></div>
+                        <div class="kv"><span class="kv-label">Ayar dosyası</span><span class="kv-value" id="settings-file-path">%APPDATA%\LuxEdge\ambilight_config.json</span></div>
+                        <div class="kv"><span class="kv-label">Günlük klasörü</span><span class="kv-value" id="system-log-path">%APPDATA%\LuxEdge</span></div>
                         <div class="actions">
                             <button class="btn btn-ghost" onclick="restartApp()">Uygulamayı yeniden başlat</button>
+                            <button class="btn btn-ghost hidden" id="exit-app">LuxEdge'den çık</button>
                         </div>
                     </div>
                 </div>

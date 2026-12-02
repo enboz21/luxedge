@@ -55,6 +55,7 @@ function fixture(owns = true, options = {}) {
     const processMock = new EventEmitter();
     processMock.env = { APPDATA: options.appData || 'MockAppData' };
     processMock.argv = options.argv || [];
+    processMock.platform = options.platform || 'win32';
     processMock.resourcesPath = path.resolve(__dirname, '..');
     const context = vm.createContext({
         require(name) {
@@ -725,6 +726,24 @@ test('second-instance restores and focuses the owned window', () => {
     f.context.process.on('window-action', action => actions.push(action));
     f.app.emit('second-instance');
     assert.deepEqual(actions, ['restore', 'show', 'focus']);
+});
+
+test('Linux hides the window without ending capture and can exit explicitly', async () => {
+    const f = fixture(true, { platform: 'linux' });
+    vm.runInContext('createWindow(); registerIpcHandlers(); mainWindow.show();', f.context);
+    const window = f.windows[0];
+    const preventDefault = () => {};
+    window.emit('close', { preventDefault });
+    assert.equal(window.isVisible(), false);
+    assert.deepEqual(f.calls, []);
+    f.app.emit('second-instance');
+    assert.equal(window.isVisible(), true);
+    assert.equal(f.windows.length, 1);
+    const exit = f.handlers.get('exit-app');
+    await exit({});
+    assert.deepEqual(f.calls, []);
+    await exit({ sender: window.webContents, senderFrame: window.webContents.mainFrame });
+    assert.deepEqual(f.calls, ['exit']);
 });
 
 test('shutdown targets only owned PID, waits asynchronously and is idempotent', async () => {

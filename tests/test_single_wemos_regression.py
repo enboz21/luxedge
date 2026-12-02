@@ -41,6 +41,21 @@ class SingleWemosRegressionTests(unittest.TestCase):
         self.assertTrue(self.backend.save_config(source_config))
         self.assertEqual(self.backend.load_config(), source_config)
 
+    def test_primary_selection_keeps_the_chosen_devices_monitor_and_edges(self):
+        first = {"id": "first", "ip": "192.0.2.10", "port": 7778, "role": "ambilight",
+                 "enabled": True, "monitor_index": 2, "leds": {"top": 30, "bottom": 20, "left": 24}}
+        other = {**first, "id": "other", "ip": "192.0.2.11"}
+        config = {"wemos_devices": [first]}
+        self.assertTrue(backend.select_primary_wemos(config))
+        self.assertEqual([config[key] for key in ("wemos_ip", "wemos_port", "led_monitor_index")],
+                         ["192.0.2.10", 7778, 2])
+        self.assertEqual([config[f"{edge}_leds"] for edge in backend.EDGES], [30, 20, 24, 0])
+        config = {"wemos_devices": [first, other]}
+        self.assertFalse(backend.select_primary_wemos(config))
+        self.assertTrue(backend.select_primary_wemos(config, "other"))
+        self.assertEqual(config["wemos_ip"], "192.0.2.11")
+        self.assertFalse(config["multi_device_enabled"])
+
     def test_save_config_keeps_a_backup_of_the_previous_single_device_config(self):
         previous = {"wemos_ip": "192.168.1.50", "wemos_port": 7777}
         replacement = {"wemos_ip": "192.168.1.51", "wemos_port": 7777}

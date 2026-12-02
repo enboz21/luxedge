@@ -28,3 +28,9 @@ class MonitorCatalog:
             self._version += 1
             return {'success': True, 'monitors': deepcopy(self._monitors),
                     'monitor_list_version': self._version}
+
+    def replace(self, monitors):
+        """Publish an authoritative list, including an empty list after sharing ends."""
+        with self._lock:
+            self._monitors = deepcopy(monitors)
+            self._version += 1

@@ -19,12 +19,8 @@ def same_code(a, b):
 
 
 def verify():
-    binary = ROOT / 'lush_backend.exe'
-    paths = [binary, ROOT / 'dist/backend/lush_backend.exe',
-             ROOT / 'dist/win-unpacked/resources/lush_backend.exe']
-    extracted = ROOT / 'build/installer-verification/resources/lush_backend.exe'
-    if extracted.exists():
-        paths.append(extracted)
+    binary = ROOT / 'dist/backend/lush_backend.exe'
+    paths = [binary, ROOT / 'dist/win-unpacked/resources/lush_backend.exe']
     hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
     assert len(set(hashes)) == 1, 'Backend binaries differ'
     archive = CArchiveReader(str(binary))

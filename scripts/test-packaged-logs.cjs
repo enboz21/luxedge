@@ -11,12 +11,13 @@ const path = require('node:path');
 const formats = require('../web_ui/log_format');
 const { luxedgeVersion } = require('../package.json');
 
-const usage = 'Usage: node scripts/test-packaged-logs.cjs <workspace path to unpacked LuxEdge.exe>';
+const usage = 'Usage: node scripts/test-packaged-logs.cjs <workspace path to unpacked LuxEdge.exe or Linux app directory>';
 if (process.argv.includes('--help')) {
     console.log(usage);
     process.exit(0);
 }
-if (process.platform !== 'win32' || process.argv.length !== 3) {
+const linux = process.platform === 'linux';
+if ((!linux && process.platform !== 'win32') || process.argv.length !== 3) {
     console.error(usage);
     process.exit(1);
 }
@@ -27,10 +28,15 @@ function isInside(parent, location) {
     return relative !== '' && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
 }
 
-const executable = fs.realpathSync(process.argv[2]);
-const resources = path.join(path.dirname(executable), 'resources');
-if (!isInside(root, executable) || path.basename(executable).toLowerCase() !== 'luxedge.exe'
-        || !fs.existsSync(path.join(resources, 'app.asar')) || !fs.existsSync(path.join(resources, 'lush_backend.exe'))) {
+const packaged = fs.realpathSync(process.argv[2]);
+const executable = linux ? (process.env.LUXEDGE_ELECTRON || '/usr/lib/electron43/electron') : packaged;
+const resources = path.join(path.dirname(packaged), 'resources');
+const valid = linux
+    ? ['main.js', 'preload.js', 'web_ui/index.html'].every(file => fs.existsSync(path.join(packaged, file)))
+        && ['ambilight_pc.py', 'ambilight_pc.pyc'].some(file => fs.existsSync(path.join(packaged, file)))
+    : path.basename(packaged).toLowerCase() === 'luxedge.exe'
+        && ['app.asar', 'lush_backend.exe'].every(file => fs.existsSync(path.join(resources, file)));
+if (!isInside(root, packaged) || !valid) {
     throw new Error('Choose an unpacked LuxEdge build in the workspace.');
 }
 const { _electron } = require(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright');
@@ -151,11 +157,15 @@ async function launch(port, options = {}) {
     const env = { ...process.env, APPDATA: profile, LOCALAPPDATA: localAppData, USERPROFILE: profile,
         TEMP: temporary, TMP: temporary, LUXEDGE_BACKEND_PORT: String(port),
         NO_PROXY: '127.0.0.1,127.0.0.2,localhost' };
+    if (linux) env.XDG_CONFIG_HOME = path.join(profile, 'xdg-config');
     delete env.ELECTRON_RUN_AS_NODE;
     electron = await _electron.launch({
         executablePath: executable, args: [
-            '--user-data-dir=' + path.join(profile, 'electron'), '--disable-gpu', '--in-process-gpu', '--no-sandbox',
+            '--user-data-dir=' + path.join(profile, 'electron'),
             '--disable-background-networking', '--disable-component-update', '--disable-features=MediaRouter',
+            ...(linux ? ['--disable-gpu', '--in-process-gpu', '--no-sandbox',
+                '--ozone-platform=' + (env.WAYLAND_DISPLAY ? 'wayland' : 'headless'), packaged] : []),
+            ...(options.backgroundStart ? ['--start-in-tray'] : []),
         ], env, timeout: 30000,
     });
     electron.process().stdout.on('data', bytes => process.stdout.write(bytes));
@@ -164,6 +174,12 @@ async function launch(port, options = {}) {
     const page = await electron.firstWindow({ timeout: 30000 });
     page.on('pageerror', error => options.rendererErrors?.push(error.message));
     await page.waitForLoadState('domcontentloaded');
+    if (options.backgroundStart) {
+        assert.equal(await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false);
+        await electron.evaluate(({ app }) => app.emit('second-instance', {}, ['luxedge']));
+        assert.equal(await electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), true);
+        console.log('PASS: Linux login launch stays hidden and a normal launch reopens the window');
+    }
     await electron.evaluate(({ app, dialog, ipcMain }, paths) => {
         for (const action of ['status', 'start', 'stop']) {
             const channel = 'windows-diagnostics-' + action;
@@ -293,6 +309,34 @@ async function main() {
             const result = await window.luxedge.getStatus();
             return result.backend_version === expectedVersion && result.connectivity?.state === 'connected';
         }, luxedgeVersion);
+        if (linux) {
+            await page.locator('#nav-system, button[data-page="system"]').first().click();
+            await waitText(page, '#system-log-path', 'packaged-logs-.*LuxEdge$');
+            const autostartSwitch = page.locator('#autostart_toggle + .switch-track');
+            await autostartSwitch.click();
+            const entry = path.join(profile, 'xdg-config', 'autostart', 'com.luxedge.app.desktop');
+            await page.waitForFunction(async () => (await window.luxedge.getAutoStart()).enabled);
+            assert.match(fs.readFileSync(entry, 'utf8'), /Exec=.*--start-in-tray/);
+            await autostartSwitch.click();
+            await page.waitForFunction(async () => !(await window.luxedge.getAutoStart()).enabled);
+            assert.ok(!fs.existsSync(entry));
+            const normalIsHidden = await page.evaluate(() => {
+                renderScreenSharing({ state: 'standby', fullscreen_available: true });
+                return document.getElementById('capture-panel').classList.contains('hidden');
+            });
+            assert.equal(normalIsHidden, true);
+            await page.locator('button[data-page="logs"]').click();
+            assert.equal(await page.locator('#windows-diagnostics-panel').isVisible(), false);
+            assert.equal(await page.locator('#linux-diagnostics-panel').isVisible(), true);
+            await page.locator('#linux-diagnostics-panel > summary').click();
+            await page.locator('#linux-network-test').click();
+            await waitText(page, '#linux-network-result', '127\\.0\\.0\\.2.*lo.*UDP Başarılı.*HTTP Başarılı');
+            console.log('PASS: Linux paths, login entry, quiet standby and platform-specific diagnostics');
+        } else {
+            assert.equal(await page.locator('#windows-diagnostics-panel').isVisible(), true);
+            assert.equal(await page.locator('#linux-diagnostics-panel').isVisible(), false);
+            console.log('PASS: Windows diagnostics panel is available on the packaged Windows build');
+        }
         await page.locator('#log-autoscroll').uncheck();
         const backendVersion = (await page.evaluate(() => window.luxedge.getStatus())).backend_version;
         await page.waitForFunction(() => visibleLogs.length === 1000);
@@ -327,7 +371,7 @@ async function main() {
         assert.ok(fs.existsSync(path.join(logDirectory, 'c4-do-not-prune.txt')));
         await electron.close();
         electron = null;
-        page = await launch(backendPort, { rendererErrors });
+        page = await launch(backendPort, { rendererErrors, backgroundStart: linux });
         await page.locator('.log-retention > summary').click();
         await waitText(page, '#log-retention-usage', '/ 8 MiB(?: ·|$)');
         assert.equal(await page.locator('#log-retention-limit').inputValue(), '8');
@@ -342,10 +386,10 @@ async function main() {
         assert.deepEqual(rendererErrors, []);
         console.log('PASS: 8 MiB retention prunes old managed segments, preserves unmanaged files and over 1,000 rows, survives restart');
         fs.writeFileSync(path.join(profile, 'result.json'), JSON.stringify({
-            verifiedAt: new Date().toISOString(), executable, profile, backendVersion,
+            verifiedAt: new Date().toISOString(), platform: process.platform, executable, profile, backendVersion,
             archiveDepth: 1200, incidentRows: 6, liveRows: liveCount, retentionMiB: 8,
             originalSegments: before, retainedSegments: segments().length, rendererErrors,
-            nativeSaveDialogTestDouble: true, windowsPolicyStatusTestDouble: true,
+            nativeSaveDialogTestDouble: true, windowsPolicyStatusTestDouble: !linux,
         }, null, 2) + '\n');
         console.log('Evidence: ' + path.join(profile, 'result.json'));
     } finally {

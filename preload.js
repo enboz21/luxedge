@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('luxedge', {
     // Durum
     getStatus: () => ipcRenderer.invoke('get-status'),
     refreshMonitors: () => ipcRenderer.invoke('refresh-monitors'),
+    startScreenSharing: () => ipcRenderer.invoke('capture-start'),
+    enableFullscreenDetection: () => ipcRenderer.invoke('enable-fullscreen-detection'),
 
     // Ağ
     scanNetwork: () => ipcRenderer.invoke('scan-network'),
@@ -38,6 +40,10 @@ contextBridge.exposeInMainWorld('luxedge', {
     syncDevice: (id, options) => ipcRenderer.invoke('sync-device', id, options),
 
     // Uygulama
+    runsInBackground: process.platform === 'linux',
+    getLinuxPaths: () => ipcRenderer.invoke('get-linux-paths'),
+    testLinuxNetwork: () => ipcRenderer.invoke('test-linux-network'),
+    exitApp: () => ipcRenderer.invoke('exit-app'),
     restartApp: () => ipcRenderer.invoke('restart-app'),
 
     // Wemos Kontrol

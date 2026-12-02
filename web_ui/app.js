@@ -12,7 +12,7 @@ const fetchOverview = poller.add('overview', fetchOverviewData, 1500);
 
 // Firmware sınırı: wemos_code.ino içindeki MAX_LED_COUNT ile aynı olmalı
 const MAX_LED_COUNT = 170;
-const UI_VERSION = '1.7.4';
+const UI_VERSION = '1.8.0';
 
 const STRIP_MODES = ['stream', 'off', 'solid', 'breathe', 'rainbow', 'chase', 'twinkle'];
 const STRIP_MODE_LABELS = {
@@ -134,6 +134,30 @@ function confirmDialog(title, text, { confirmLabel = 'Onayla', danger = false } 
 let autoSaveTimer = null;
 let isEditingMode = false;
 let editModeTimer = null;
+let linuxAmbilight = false;
+let linuxBrightnessTimer = null;
+let linuxBrightnessEdit = 0;
+let linuxBrightnessSave = Promise.resolve();
+
+function queueLinuxBrightness(value) {
+    const edit = ++linuxBrightnessEdit;
+    clearTimeout(linuxBrightnessTimer);
+    linuxBrightnessTimer = setTimeout(() => {
+        linuxBrightnessSave = linuxBrightnessSave.then(async () => {
+            try {
+                const result = await api.saveConfig({ linux_brightness: value });
+                if (!result.success) throw new Error(result.message);
+            } catch {
+                showToast('Ambilight parlaklığı kaydedilemedi', 'error');
+            } finally {
+                if (edit === linuxBrightnessEdit) {
+                    linuxBrightnessTimer = null;
+                    await fetchStatus();
+                }
+            }
+        });
+    }, 250);
+}
 
 function handleInputEdit(isIpField = false) {
     isEditingMode = true;
@@ -173,6 +197,7 @@ function bindAmbilightInputs() {
         els.fullscreenMaxBrightness.addEventListener('input', event => {
             els.fullscreenMaxBrightnessVal.textContent = event.target.value;
             updateEstimatedAmper();
+            if (linuxAmbilight) queueLinuxBrightness(Number(event.target.value));
         });
     }
 
@@ -183,8 +208,11 @@ function bindAmbilightInputs() {
     ];
     configInputs.forEach(input => {
         if (!input) return;
-        input.addEventListener('input', () => handleInputEdit(false));
-        input.addEventListener('change', () => handleInputEdit(false));
+        const edit = () => {
+            if (input !== els.fullscreenMaxBrightness || !linuxAmbilight) handleInputEdit(false);
+        };
+        input.addEventListener('input', edit);
+        input.addEventListener('change', edit);
     });
     [els.topLeds, els.bottomLeds, els.leftLeds, els.rightLeds].forEach(input => {
         if (input) input.addEventListener('input', renderEdgePreviewFromInputs);
@@ -201,7 +229,13 @@ function bindAmbilightInputs() {
     }
 
     if (els.autostartToggle && api.getAutoStart) {
-        api.getAutoStart().then(result => { els.autostartToggle.checked = result.enabled; }).catch(() => { });
+        api.getAutoStart().then(result => {
+            els.autostartToggle.checked = result.enabled;
+            if (result.supported === false) {
+                els.autostartToggle.disabled = true;
+                els.autostartToggle.closest('label')?.setAttribute('title', 'Bu Linux paketinde otomatik başlatma kullanılamıyor.');
+            }
+        }).catch(() => { });
         els.autostartToggle.addEventListener('change', async event => {
             const enabled = event.target.checked;
             try {
@@ -237,7 +271,48 @@ function renderEdgePreviewFromInputs() {
 // --- Pencere düğmeleri ---
 document.getElementById('btn-minimize').onclick = () => api.minimizeWindow();
 document.getElementById('btn-maximize').onclick = () => api.maximizeWindow();
-document.getElementById('btn-close').onclick = () => api.closeWindow();
+const closeWindowButton = document.getElementById('btn-close');
+closeWindowButton.onclick = () => api.closeWindow();
+if (api?.runsInBackground) {
+    closeWindowButton.title = 'Pencereyi gizle ve Ambilight çalışmaya devam etsin';
+    closeWindowButton.setAttribute('aria-label', closeWindowButton.title);
+    const exitAppButton = document.getElementById('exit-app');
+    exitAppButton.classList.remove('hidden');
+    exitAppButton.onclick = () => api.exitApp();
+    document.getElementById('autostart-hint').textContent = 'GNOME oturumu açılınca LuxEdge arka planda çalışır.';
+    api.getLinuxPaths().then(paths => {
+        if (!paths) return;
+        document.getElementById('settings-file-path').textContent = paths.settings;
+        document.getElementById('system-log-path').textContent = paths.logs;
+    }).catch(() => {});
+    document.getElementById('windows-diagnostics-panel').classList.add('hidden');
+    document.getElementById('linux-diagnostics-panel').classList.remove('hidden');
+    document.querySelector('#log-source option[value="windows"]').hidden = true;
+    document.querySelector('#log-stage option[value="windows_audit"]').hidden = true;
+    const networkButton = document.getElementById('linux-network-test');
+    const networkResult = document.getElementById('linux-network-result');
+    networkButton.onclick = async () => {
+        networkButton.disabled = true;
+        networkResult.textContent = 'Bağlantı kontrol ediliyor…';
+        try {
+            const result = await api.testLinuxNetwork();
+            if (result.message) {
+                networkResult.textContent = result.message;
+            } else {
+                const { target, route, connection } = result;
+                const path = route ? [route.dev, route.prefsrc, route.gateway].filter(Boolean).join(' · ')
+                    : 'Ağ yolu bulunamadı';
+                const outcome = value => value === true ? 'Başarılı' : value === false ? 'Başarısız' : 'Denenmedi';
+                networkResult.textContent = `${target} · ${path} · UDP ${outcome(connection.udp_ok)} · HTTP ${outcome(connection.http_ok)}`;
+            }
+            await fetchLogs();
+        } catch {
+            networkResult.textContent = 'Bağlantı durumu alınamadı.';
+        } finally {
+            networkButton.disabled = false;
+        }
+    };
+}
 
 // --- Monitör listesi ---
 let availableMonitors = [];
@@ -416,6 +491,7 @@ function setDeviceForm(device = null) {
     document.getElementById('device-right-leds').value = leds.right || 0;
     document.getElementById('device-form-title').textContent = device ? (device.name || 'Cihaz') : 'Yeni cihaz';
     document.getElementById('delete-device-button').classList.toggle('hidden', !device || isLegacy);
+    updateMainWemosButton(device);
     document.getElementById('apply-device-button').disabled = !device;
 
     // Ana Wemos'un adres ve kenar ayarları Ambilight sayfasından yönetilir.
@@ -671,6 +747,29 @@ async function saveDevice(silent = false) {
     } catch (error) {
         showToast(error.message || 'Cihaz kaydedilemedi', 'error');
         return false;
+    }
+}
+
+function updateMainWemosButton(device) {
+    document.getElementById('use-main-wemos')?.classList.toggle('hidden',
+        !linuxAmbilight || !device?.enabled || device.role !== 'ambilight'
+        || device.id === LEGACY_ID || (device.ip === mainTarget.ip && device.port === mainTarget.port));
+}
+
+async function useMainWemos() {
+    const button = document.getElementById('use-main-wemos');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+        const result = await api.saveConfig({ primary_device_id: deviceFormValue('device-id') });
+        if (!result.success) throw new Error(result.message || 'Ana Wemos seçilemedi');
+        await fetchStatus();
+        await fetchDevices();
+        showToast('Ana Wemos güncellendi', 'success');
+    } catch (error) {
+        showToast(error.message, 'error');
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -950,9 +1049,78 @@ function setIfIdle(element, value) {
     if (element && value !== undefined && document.activeElement !== element && !isEditingMode) element.value = value;
 }
 
+const captureRetry = document.getElementById('capture-retry');
+const enableFullscreenDetection = document.getElementById('enable-fullscreen-detection');
+let captureRetryPending = false;
+
+enableFullscreenDetection?.addEventListener('click', async () => {
+    enableFullscreenDetection.disabled = true;
+    try {
+        if (!await api.enableFullscreenDetection()) {
+            showToast('GNOME uzantısı etkinleştirilemedi. Paketi kurduktan sonra GNOME oturumunu yeniden aç.', 'warning');
+        }
+    } catch {
+        showToast('GNOME tam ekran algılaması etkinleştirilemedi.', 'error');
+    } finally {
+        enableFullscreenDetection.disabled = false;
+    }
+});
+
+captureRetry?.addEventListener('click', async () => {
+    if (captureRetryPending) return;
+    captureRetryPending = true;
+    captureRetry.disabled = true;
+    try {
+        const result = await api.startScreenSharing();
+        await fetchStatus();
+        if (!result.success && !captureRetry.classList.contains('hidden')) {
+            showToast('Ekran paylaşımı isteği gönderilemedi.', 'error');
+        }
+    } catch {
+        showToast('Ekran paylaşımı isteği gönderilemedi.', 'error');
+    } finally {
+        captureRetryPending = false;
+        captureRetry.disabled = false;
+    }
+});
+
+function renderScreenSharing(capture) {
+    if (!capture) return;
+    if (!linuxAmbilight) {
+        linuxAmbilight = true;
+        document.querySelector('label[for="fullscreen_max_brightness"]').textContent = 'Ambilight parlaklığı';
+        document.getElementById('ambilight-brightness-help').textContent =
+            "Tüm ekran akışlarına uygulanır. Akım tahmini tüm LED'lerin beyaz yanması içindir.";
+        document.querySelector('#windows-idle-color > span').textContent = 'GNOME vurgu rengini kullan';
+    }
+    const capturePanel = document.getElementById('capture-panel');
+    const message = document.getElementById('capture-message');
+    const label = capture.message || 'Ekran paylaşımı bekleniyor.';
+    if (message.textContent !== label) message.textContent = label;
+    captureRetry.classList.toggle('hidden', ['active', 'requesting', 'standby'].includes(capture.state));
+    const paused = document.getElementById('capture-paused-devices');
+    const reasons = (capture.paused_devices || []).map(device =>
+        `${device.name}: Monitör ${device.monitors.join(', ')} paylaşılmadığı için ekran akışı duraklatıldı.`);
+    if (JSON.stringify(reasons) !== paused.dataset.reasons) {
+        paused.dataset.reasons = JSON.stringify(reasons);
+        paused.replaceChildren(...reasons.map(reason => {
+            const item = document.createElement('li');
+            item.textContent = reason;
+            return item;
+        }));
+    }
+    paused.classList.toggle('hidden', !reasons.length);
+    const normal = (capture.state === 'active' && !reasons.length)
+        || (capture.state === 'standby' && capture.fullscreen_available);
+    capturePanel.classList.toggle('hidden', normal);
+    document.getElementById('wayland-fullscreen-note').classList.toggle('hidden', capture.fullscreen_available);
+    enableFullscreenDetection.classList.toggle('hidden', capture.fullscreen_available);
+}
+
 function updateUI(status) {
     applyMonitorSnapshot(status);
     renderConnection(els, status);
+    renderScreenSharing(status.capture);
 
     const target = JSON.stringify([status.wemos_ip || '', status.wemos_port || 7777]);
     if (target !== connectionTarget) {
@@ -965,6 +1133,7 @@ function updateUI(status) {
         mainTarget = { ip: status.wemos_ip || '', port: status.wemos_port || 7777 };
         renderWemosTargets();
     }
+    if (linuxAmbilight) updateMainWemosButton(deviceRecords.find(device => device.id === deviceFormValue('device-id')));
     els.localIp.textContent = status.local_ip || '-';
     document.getElementById('ov-wemos-ip').textContent = status.wemos_ip ? `${status.wemos_ip}:${status.wemos_port || 7777}` : 'IP bekleniyor';
 
@@ -989,7 +1158,6 @@ function updateUI(status) {
     if (!isEditingMode) {
         els.totalLeds.textContent = status.total_leds || '0';
         if (els.ambTotalLeds) els.ambTotalLeds.textContent = status.total_leds || '0';
-        updateEstimatedAmper();
         setIfIdle(els.topLeds, status.top_leds);
         setIfIdle(els.bottomLeds, status.bottom_leds);
         setIfIdle(els.leftLeds, status.left_leds);
@@ -998,9 +1166,12 @@ function updateUI(status) {
         setIfIdle(els.edgeOffset, status.edge_offset);
         renderEdgePreview(status.top_leds || 0, status.bottom_leds || 0, status.left_leds || 0, status.right_leds || 0);
 
-        if (status.led_monitor_index !== undefined && els.ledMonitorIndex && document.activeElement !== els.ledMonitorIndex
-            && Array.from(els.ledMonitorIndex.options).some(option => option.value === String(status.led_monitor_index))) {
-            els.ledMonitorIndex.value = status.led_monitor_index;
+        if (status.led_monitor_index !== undefined && els.ledMonitorIndex && document.activeElement !== els.ledMonitorIndex) {
+            if (linuxAmbilight && !Array.from(els.ledMonitorIndex.options).some(option => option.value === String(status.led_monitor_index))) {
+                renderMonitorOptions(els.ledMonitorIndex, availableMonitors, status.led_monitor_index, document);
+            } else if (Array.from(els.ledMonitorIndex.options).some(option => option.value === String(status.led_monitor_index))) {
+                els.ledMonitorIndex.value = status.led_monitor_index;
+            }
         }
         const monitorName = document.getElementById('ov-monitor-name');
         if (monitorName && status.led_monitor_index !== undefined) monitorName.textContent = monitorLabel(status.led_monitor_index);
@@ -1009,19 +1180,23 @@ function updateUI(status) {
     }
 
     if (status.idle_mode !== undefined && els.idleMode && document.activeElement !== els.idleMode && !isEditingMode) els.idleMode.checked = status.idle_mode;
-    if (status.idle_use_windows_color !== undefined && els.idleUseWindowsColor && document.activeElement !== els.idleUseWindowsColor && !isEditingMode) {
-        els.idleUseWindowsColor.checked = status.idle_use_windows_color;
-        if (els.idleColor) els.idleColor.disabled = status.idle_use_windows_color;
+    const useSystemColor = linuxAmbilight ? status.idle_use_linux_color : status.idle_use_windows_color;
+    if (useSystemColor !== undefined && els.idleUseWindowsColor && document.activeElement !== els.idleUseWindowsColor && !isEditingMode) {
+        els.idleUseWindowsColor.checked = useSystemColor;
+        if (els.idleColor) els.idleColor.disabled = useSystemColor;
     }
     if (status.idle_color !== undefined && els.idleColor && document.activeElement !== els.idleColor && !isEditingMode) els.idleColor.value = status.idle_color;
     if (status.idle_brightness !== undefined && els.idleBrightness && document.activeElement !== els.idleBrightness && !isEditingMode) {
         els.idleBrightness.value = status.idle_brightness;
         if (els.idleBrightnessVal) els.idleBrightnessVal.textContent = status.idle_brightness + '%';
     }
-    if (status.fullscreen_max_brightness !== undefined && els.fullscreenMaxBrightness && document.activeElement !== els.fullscreenMaxBrightness && !isEditingMode) {
-        els.fullscreenMaxBrightness.value = status.fullscreen_max_brightness;
-        if (els.fullscreenMaxBrightnessVal) els.fullscreenMaxBrightnessVal.textContent = status.fullscreen_max_brightness;
+    const brightness = linuxAmbilight ? status.linux_brightness : status.fullscreen_max_brightness;
+    if (brightness !== undefined && els.fullscreenMaxBrightness && document.activeElement !== els.fullscreenMaxBrightness
+        && !isEditingMode && linuxBrightnessTimer === null) {
+        els.fullscreenMaxBrightness.value = brightness;
+        if (els.fullscreenMaxBrightnessVal) els.fullscreenMaxBrightnessVal.textContent = brightness;
     }
+    if (!isEditingMode) updateEstimatedAmper();
     if (status.fps !== undefined && els.targetFps && document.activeElement !== els.targetFps && !isEditingMode) {
         els.targetFps.value = status.fps;
         if (els.targetFpsVal) els.targetFpsVal.textContent = status.fps + ' FPS';
@@ -1136,6 +1311,12 @@ async function saveConfig(silent = false) {
             led_monitor_index: parseInt(els.ledMonitorIndex?.value) || 1,
         };
 
+        if (linuxAmbilight) {
+            delete config.fullscreen_max_brightness;
+            config.idle_use_linux_color = config.idle_use_windows_color;
+            delete config.idle_use_windows_color;
+            config.idle_brightness = Number(els.idleBrightness.value);
+        }
         const manualIp = els.manualIpInput && els.manualIpInput.value.trim();
         if (manualIp) config.wemos_ip = manualIp;
 
@@ -1314,6 +1495,7 @@ let windowsDiagnosticsPending = false;
 let windowsDiagnosticsRevision = 0;
 
 async function fetchWindowsDiagnosticsData() {
+    if (api?.runsInBackground) return;
     if (currentPage !== 'logs' || windowsDiagnosticsPending) return;
     const revision = windowsDiagnosticsRevision;
     let status;

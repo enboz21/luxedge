@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LuxEdge
+Comment=Screen-synchronized Wemos lighting
+Comment[tr]=Ekranla eşzamanlı Wemos aydınlatması
+Exec=luxedge
+Icon=com.luxedge.app
+Terminal=false
+Categories=Utility;
+StartupWMClass=com.luxedge.app

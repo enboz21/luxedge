@@ -12,6 +12,7 @@ class MonitorTests(unittest.TestCase):
             def patch(name, **kwargs):
                 return stack.enter_context(mock.patch.object(backend, name, **kwargs))
             catalog = MonitorCatalog()
+            patch('IS_LINUX', new=False)
             patch('monitor_catalog', new=catalog)
             scan = patch('get_available_monitors', return_value=[{'index': 1}])
             patch('load_config', return_value={'wemos_ip': '', 'fps': 60})

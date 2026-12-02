@@ -1,34 +1,45 @@
 import socket
 import numpy as np
-from mss import mss
 from PIL import Image
 import time
 import json
 import os
 import sys
+import signal
 import io
 import copy
 import ipaddress
 import hmac
 import uuid
 import logging
+from pathlib import Path
 from datetime import datetime, timezone
 from diagnostic_logs import DiagnosticLogHandler, HISTORY_LIMIT, STREAM_THREAD
 from wemos_diagnostics import WemosDiagnostics
 from windows_audit_session import WindowsAuditSession
 from windows_wfp import TCP, UDP, WfpDiagnostics, transport_error
 from stream_diagnostics import StreamDiagnostics
-from frame_processing import FrameCapture, FrameTimings, edge_colors, edge_rgb, pack_rgb, solid_frame, frame_delay
+from frame_processing import CaptureUnavailable, FrameCapture, FrameTimings, edge_colors, edge_rgb, pack_rgb, solid_frame, frame_delay
 from monitor_catalog import MonitorCatalog
 from connectivity import Connectivity, describe_probe, legacy_connection, next_probe_at, probe_error, probe_result
 
 monitor_catalog = MonitorCatalog()
-APP_VERSION = "1.7.4"
+APP_VERSION = "1.8.0"
 BACKEND_PORT = int(os.environ.get('LUXEDGE_BACKEND_PORT', '8888'))
 # Electron portu kendisi seçip ortam değişkeniyle verir; o zaman başka porta kaymak yasak.
 BACKEND_PORT_STRICT = 'LUXEDGE_BACKEND_PORT' in os.environ
 WINDOWS_DIAGNOSTICS_TOKEN = os.environ.pop('LUXEDGE_WINDOWS_DIAGNOSTICS_TOKEN', '').encode('utf-8')
 LIVE_LOG_TOKEN = os.environ.pop('LUXEDGE_LIVE_LOG_TOKEN', '').encode('utf-8')
+IS_LINUX = sys.platform == 'linux'
+CAPTURE_TOKEN = os.environ.pop('LUXEDGE_CAPTURE_TOKEN', '').encode('utf-8') if IS_LINUX else b''
+
+if sys.platform == 'win32':
+    import winreg
+    from mss import mss
+else:
+    def mss():
+        from mss import mss as create_mss
+        return create_mss()
 
 # Windows konsolunda emoji/Unicode desteği için encoding'i UTF-8'e ayarla.
 # PyInstaller --noconsole çalıştırmalarında stdout/stderr None olabilir.
@@ -36,18 +47,22 @@ if sys.stdout is not None and hasattr(sys.stdout, 'buffer') and sys.stdout.encod
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 if sys.stderr is not None and hasattr(sys.stderr, 'buffer') and sys.stderr.encoding != 'utf-8':
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-import winreg
 import ctypes
 import threading
 import urllib.request
 import urllib.parse
 import subprocess
 import re
-from pathlib import Path
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import http.server
 import struct
 from device_overview import device_overview
+
+
+def user_data_directory():
+    if IS_LINUX and not os.environ.get('APPDATA'):
+        return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'LuxEdge'
+    return Path(os.environ.get('APPDATA', os.path.expanduser('~'))) / 'LuxEdge'
 
 # ============================================================
 # LOG SİSTEMİ
@@ -57,7 +72,7 @@ def setup_logger():
     logger = logging.getLogger('luxedge')
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
-    log_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'LuxEdge')
+    log_dir = user_data_directory()
     if not any(isinstance(handler, DiagnosticLogHandler) for handler in logger.handlers):
         handler = DiagnosticLogHandler(log_dir)
         handler.setFormatter(logging.Formatter('[%(levelname)s] %(message)s'))
@@ -71,7 +86,7 @@ windows_audit_session = WindowsAuditSession(log)
 wfp_diagnostics = WfpDiagnostics(log, audit_session=windows_audit_session)
 
 # Windows'ta subprocess çağrılarında CMD penceresi açılmasını engelle
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
 
 def _subprocess_kwargs():
     """Platform'a uygun subprocess parametreleri döndürür"""
@@ -84,18 +99,21 @@ def _subprocess_kwargs():
     kwargs['creationflags'] = CREATE_NO_WINDOW
     return kwargs
 
-try:
-    import pystray
-    from pystray import MenuItem as item
-    PYSTRAY_AVAILABLE = True
-except ImportError:
-    PYSTRAY_AVAILABLE = False
+PYSTRAY_AVAILABLE = False
+if sys.platform == 'win32':
+    try:
+        import pystray
+        from pystray import MenuItem as item
+        PYSTRAY_AVAILABLE = True
+    except ImportError:
+        pass
 
 # ============================================================
 # KONFIGÜRASYON YÖNETİMİ
 # ============================================================
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ambilight_config.json")
+wayland_capture = None
 
 # Çoklu cihaz geçişi için config şeması. Bu aşamada worker hâlâ eski tekli
 # alanları kullanır; yeni şema yalnız sonraki API/UI adımlarına hazırlıktır.
@@ -118,19 +136,21 @@ import shutil
 def get_config_path():
     """EXE çalışırken config dosyasının yolunu döndürür (Önceki ayarları kaybetmeden taşıyarak)"""
     # 1. Eski sorunlu (Permission Denied alan) system dizini lokasyonu
-    if getattr(sys, 'frozen', False):
+    if IS_LINUX:
+        old_path = None if os.environ.get('APPDATA') else Path.home() / 'LuxEdge' / 'ambilight_config.json'
+    elif getattr(sys, 'frozen', False):
         old_path = os.path.join(os.path.dirname(sys.executable), "ambilight_config.json")
     else:
         old_path = CONFIG_FILE
         
     # 2. Yeni Kullanıcıya özel sorunsuz dizin
-    config_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'LuxEdge')
+    config_dir = user_data_directory()
     
     os.makedirs(config_dir, exist_ok=True)
     new_path = os.path.join(config_dir, "ambilight_config.json")
     
     # 3. Eğer kullanıcı eski ayarlarını taşıyorsa ve yeni dosya henüz yoksa, ESKİSİNİ KOPYALA ki ledleri sıfırlanmasın!
-    if not os.path.exists(new_path) and os.path.exists(old_path):
+    if old_path and not os.path.exists(new_path) and os.path.exists(old_path):
         try:
             shutil.copy2(old_path, new_path)
         except Exception:
@@ -261,6 +281,30 @@ def normalize_config_for_multi_device(config):
             normalized["wemos_devices"][index] = refreshed
 
     return normalized
+
+
+def select_primary_wemos(config, device_id=None):
+    """Copy an eligible Linux device into the single-device settings."""
+    if device_id is None and (str(config.get("wemos_ip") or "").strip()
+                              or config.get("multi_device_enabled")):
+        return False
+    candidates = [
+        device for device in config.get("wemos_devices", [])
+        if isinstance(device, dict) and device.get("enabled") and device.get("ip")
+        and device_role(device) == "ambilight" and (device_id is None or device.get("id") == device_id)
+    ]
+    if len(candidates) != 1:
+        if device_id is not None:
+            raise ValueError("Etkin bir Ambilight cihazı seçin.")
+        return False
+    device = candidates[0]
+    config.update(wemos_ip=device["ip"], wemos_port=device.get("port", 7777),
+                  led_monitor_index=device.get("monitor_index", 1))
+    for edge in EDGES:
+        config[f"{edge}_leds"] = device.get("leds", {}).get(edge, 0)
+    if device_id is not None:
+        config["multi_device_enabled"] = False
+    return True
 
 
 def _hex_color(value, field_name):
@@ -631,6 +675,15 @@ def find_wemos_ip_on_network(progress_callback=None):
     1) Akıllı UDP Broadcast dener
     2) Bulamazsa HTTP ile subnet taraması yapar (fallback)
     """
+    if IS_LINUX:
+        from linux_wemos_discovery import discover
+        preferred = (load_config() or {}).get('wemos_ip')
+        addresses = discover(preferred_ip=preferred)
+        found = preferred if preferred in addresses else next(iter(addresses), None)
+        if found and progress_callback:
+            progress_callback(f'Bulundu: {found}')
+        return found
+
     print("DEBUG: Wemos arama başlatıldı (Akıllı UDP)...")
     
     found_ip = None
@@ -759,6 +812,10 @@ def find_wemos_ip_on_network(progress_callback=None):
 
 def find_all_wemos_on_network(timeout=3.0):
     """UDP discovery yanıtlarını toplayıp tüm benzersiz Wemos IP'lerini döndür."""
+    if IS_LINUX:
+        from linux_wemos_discovery import discover
+        return discover(timeout, preferred_ip=(load_config() or {}).get('wemos_ip'))
+
     discovered = set()
     local_ip = get_local_ip()
     broadcast_list = ['255.255.255.255']
@@ -1210,10 +1267,12 @@ def get_led_monitor_index(sct_inst=None):
         pass
 
     # 3) Varsayılan: birincil fiziksel monitör (asla 0 / sanal ekran dönmez)
-    return get_primary_monitor_index(sct_inst)
+    return 1 if wayland_capture is not None else get_primary_monitor_index(sct_inst)
 
 def get_available_monitors(sct_inst=None):
     """Sistemdeki fiziksel monitörleri listeler (Web UI için)"""
+    if wayland_capture is not None:
+        return list(wayland_capture.monitors.values())
     monitors_list = []
     try:
         def _extract(s):
@@ -1376,9 +1435,16 @@ def reverse_rgb_frame(frame):
 
 
 def grab_edge_frame(top, bottom, left, right, width, offset, capture, monitor_index, brightness=255):
-    if not 0 < monitor_index < len(capture.monitors):
-        monitor_index = get_primary_monitor_index(capture)
-    screenshot = capture.grab(capture.monitors[monitor_index])
+    monitors = capture.monitors
+    if isinstance(monitors, dict):
+        monitor = monitors.get(monitor_index)
+        if monitor is None:
+            raise CaptureUnavailable(f'Monitör {monitor_index} paylaşılmıyor.')
+    else:
+        if not 0 < monitor_index < len(monitors):
+            monitor_index = get_primary_monitor_index(capture)
+        monitor = monitors[monitor_index]
+    screenshot = capture.grab(monitor)
     return pack_rgb(edge_rgb(screenshot, top, bottom, left, right, width, offset), brightness)
 
 # ============================================================
@@ -1539,8 +1605,18 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
                 self.handle_windows_diagnostics('start')
             elif self.path == '/api/windows-diagnostics/stop':
                 self.handle_windows_diagnostics('stop')
+            elif self.path in ('/api/capture/start', '/api/capture/reselect') and wayland_capture is not None:
+                supplied = self.headers.get('X-LuxEdge-Capture-Token', '').encode('utf-8')
+                if not CAPTURE_TOKEN or not hmac.compare_digest(CAPTURE_TOKEN, supplied):
+                    self.send_error(403)
+                else:
+                    accepted = wayland_capture.start(reselect=self.path == '/api/capture/reselect')
+                    self._safe_send_json({'success': accepted}, allow_origin=False)
             elif self.path == '/api/monitors/refresh':
-                self._safe_send_json(monitor_catalog.refresh(get_available_monitors))
+                if wayland_capture is None:
+                    self._safe_send_json(monitor_catalog.refresh(get_available_monitors))
+                else:
+                    self._safe_send_json({'success': True, **monitor_catalog.snapshot()})
             elif self.path == '/api/devices/mode':
                 self.handle_devices_mode()
             elif self.path == '/api/devices':
@@ -1666,6 +1742,9 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
         status['backend_version'] = APP_VERSION
         status['backend_port'] = BACKEND_PORT
         status['backend_pid'] = os.getpid()
+        if wayland_capture is not None:
+            status['capture'] = wayland_capture.snapshot()
+            status['capture']['paused_devices'] = status.pop('capture_paused_devices', [])
 
         # Uptime hesapla
         if status['uptime_start'] > 0:
@@ -1751,6 +1830,8 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
     def handle_device_create(self):
         try:
             config, device = create_wemos_device(load_config() or {}, self._read_json_body())
+            if IS_LINUX:
+                select_primary_wemos(config)
             if not save_config(config):
                 raise ValueError("Cihaz kaydedilemedi")
             result = {"success": True, "device": device, "message": "Cihaz pasif olarak eklendi."}
@@ -1761,6 +1842,8 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
     def handle_device_update(self, device_id):
         try:
             config, device = update_wemos_device(load_config() or {}, device_id, self._read_json_body())
+            if IS_LINUX:
+                select_primary_wemos(config)
             if not save_config(config):
                 raise ValueError("Cihaz kaydedilemedi")
             invalidate_device_validation(device_id)
@@ -1834,9 +1917,18 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             new_config = json.loads(body.decode('utf-8'))
+            primary_id = new_config.pop("primary_device_id", None) if IS_LINUX else None
             # Sadece whitelisted anahtarları kabul et (OTA kilitli anahtarları filtrele)
             filtered_config = {}
             for k, v in new_config.items():
+                if IS_LINUX and k == "idle_use_linux_color":
+                    if type(v) is not bool:
+                        raise ValueError("GNOME tema rengi ayarı geçersiz")
+                    filtered_config[k] = v
+                    continue
+                if IS_LINUX and k == "linux_brightness":
+                    filtered_config[k] = _device_integer(v, k, 30, 255)
+                    continue
                 if k in ALLOWED_CONFIG_KEYS:
                     # Boş veya sadece boşluklardan oluşan wemos_ip gelirse mevcut IP'yi koru
                     if k == "wemos_ip" and (v is None or not str(v).strip()):
@@ -1849,6 +1941,11 @@ class WebUIHandler(http.server.BaseHTTPRequestHandler):
 
             current_config = load_config() or {}
             current_config.update(filtered_config)
+            if primary_id is not None:
+                select_primary_wemos(current_config, primary_id)
+                for key in ("wemos_ip", "wemos_port", "led_monitor_index", "multi_device_enabled",
+                            "top_leds", "bottom_leds", "left_leds", "right_leds"):
+                    filtered_config[key] = current_config[key]
 
             if save_config(current_config):
                 if 'wemos_ip' in filtered_config or 'wemos_port' in filtered_config:
@@ -2499,6 +2596,7 @@ def frame_error_context(details):
 def ambilight_worker(config):
     """Ambilight'i arka planda çalıştıran thread fonksiyonu"""
     global running, sock, sct
+    portal_capture = wayland_capture
     
     TOP_LEDS = config.get("top_leds", 34)
     BOTTOM_LEDS = config.get("bottom_leds", 34)
@@ -2514,6 +2612,11 @@ def ambilight_worker(config):
     IDLE_COLOR = config.get("idle_color", "#ff0000")
     IDLE_BRIGHTNESS = config.get("idle_brightness", 50)
     FULLSCREEN_MAX_BRIGHTNESS = config.get("fullscreen_max_brightness", 255)
+    linux_brightness = config.get("linux_brightness", 255)
+    use_linux_color = config.get("idle_use_linux_color", False)
+    if portal_capture is not None:
+        update_status("linux_brightness", linux_brightness)
+        update_status("idle_use_linux_color", use_linux_color)
     
     TOTAL_LEDS = TOP_LEDS + BOTTOM_LEDS + LEFT_LEDS + RIGHT_LEDS
     
@@ -2622,26 +2725,28 @@ def ambilight_worker(config):
     
     timer_started = False
     try:
-        try:
-            timer_started = ctypes.windll.winmm.timeBeginPeriod(1) == 0
-        except (AttributeError, OSError):
-            pass
+        if portal_capture is None:
+            try:
+                timer_started = ctypes.windll.winmm.timeBeginPeriod(1) == 0
+            except (AttributeError, OSError):
+                pass
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sct = mss()
+        sct = portal_capture if portal_capture is not None else mss()
         frame_capture = FrameCapture(sct)
         monitor_version = monitor_catalog.version
         led_idx = get_led_monitor_index(sct)
-        if not hasattr(sct, 'monitors') or led_idx >= len(sct.monitors) or led_idx <= 0:
-            led_idx = get_primary_monitor_index(sct)
+        if portal_capture is None:
+            if not hasattr(sct, 'monitors') or led_idx >= len(sct.monitors) or led_idx <= 0:
+                led_idx = get_primary_monitor_index(sct)
+            mon_name = sct.monitors[led_idx].get('name', f'Monitör {led_idx}') if (hasattr(sct, 'monitors') and led_idx < len(sct.monitors)) else 'Bilinmeyen'
+            log.info(f"[MONITOR] Ambilight için kullanılacak monitör: {led_idx} ({mon_name})")
         update_status("led_monitor_index", led_idx)
-        mon_name = sct.monitors[led_idx].get('name', f'Monitör {led_idx}') if (hasattr(sct, 'monitors') and led_idx < len(sct.monitors)) else 'Bilinmeyen'
-        log.info(f"[MONITOR] Ambilight için kullanılacak monitör: {led_idx} ({mon_name})")
         legacy_target = ('legacy-primary', WEMOS_IP, WEMOS_PORT)
         stream_diagnostics.configure([legacy_target] if WEMOS_IP else [], FPS)
         stream_diagnostics.thread.start()
 
         while running:
-            if monitor_catalog.version != monitor_version:
+            if portal_capture is None and monitor_catalog.version != monitor_version:
                 # MSS is thread-local: rebuild on the capture thread after the button refresh.
                 monitor_version = monitor_catalog.version
                 replacement = None
@@ -2669,6 +2774,11 @@ def ambilight_worker(config):
                 config_check_timer = current_time_check
                 new_config = load_config()
                 if new_config:
+                    if portal_capture is not None:
+                        select_primary_wemos(new_config)
+                        linux_brightness = new_config.get("linux_brightness", 255)
+                        use_linux_color = new_config.get("idle_use_linux_color", False)
+                        update_status("idle_use_linux_color", use_linux_color)
                     # Canlı config güncelleme (Yeniden başlatmaya gerek kalmadan tüm ayarları yansıt)
                     new_top = new_config.get("top_leds", TOP_LEDS)
                     new_bottom = new_config.get("bottom_leds", BOTTOM_LEDS)
@@ -2728,10 +2838,11 @@ def ambilight_worker(config):
                         update_status("fps", FPS)
                         log.info('[CONFIG] LED, kenar ve bekleme modu ayarları güncellendi.')
                     
-                    new_mon_idx = os.environ.get("LED_MONITOR_INDEX") or new_config.get("led_monitor_index", get_primary_monitor_index(sct))
+                    default_monitor = 1 if portal_capture is not None else get_primary_monitor_index(sct)
+                    new_mon_idx = os.environ.get("LED_MONITOR_INDEX") or new_config.get("led_monitor_index", default_monitor)
                     if new_mon_idx is not None and int(new_mon_idx) != led_idx:
                         led_idx = int(new_mon_idx)
-                        if not 0 < led_idx < len(sct.monitors):
+                        if portal_capture is None and not 0 < led_idx < len(sct.monitors):
                             led_idx = get_primary_monitor_index(sct)
                         _fullscreen_cache['time'] = 0
                         update_status("led_monitor_index", led_idx)
@@ -2779,10 +2890,45 @@ def ambilight_worker(config):
                         targets = [legacy_target] if WEMOS_IP else []
                     stream_diagnostics.configure(targets, FPS)
 
+            linux_standby = False
+            if portal_capture is not None:
+                fullscreen_monitors = portal_capture.fullscreen_monitors()
+                linux_standby = IDLE_MODE and (fullscreen_monitors is None or led_idx not in fullscreen_monitors)
+                portal_capture.set_standby(linux_standby)
+
             # IP ayarlanmamışsa bekle
             if not WEMOS_IP and not multi_device_mode:
+                if portal_capture is not None:
+                    update_status('capture_paused_devices', [])
                 time.sleep(1)
                 continue
+
+            stream_devices = active_multi_devices
+            if portal_capture is not None and not linux_standby:
+                frame_capture.monitors = portal_capture.monitors
+                shared = frame_capture.monitors.keys()
+                paused = []
+                if multi_device_mode:
+                    stream_devices = []
+                    for device in active_multi_devices:
+                        monitors = ({int(strip.get('monitor_index', 1)) for strip in stream_strips(device)}
+                                    if device_role(device) == 'strips' else {int(device.get('monitor_index', 1))})
+                        missing = sorted(monitors - shared)
+                        if missing:
+                            paused.append({'name': device.get('name') or device['id'], 'monitors': missing})
+                        else:
+                            stream_devices.append(device)
+                elif led_idx not in shared:
+                    paused.append({'name': 'Ana Wemos', 'monitors': [led_idx]})
+                update_status('capture_paused_devices', paused)
+                if (multi_device_mode and not stream_devices) or (not multi_device_mode and paused):
+                    update_status('actual_fps', 0)
+                    update_status('packets_sent', packets_sent)
+                    fps_counter, fps_timer = 0, time.perf_counter()
+                    time.sleep(0.2)
+                    continue
+            elif linux_standby:
+                update_status('capture_paused_devices', [])
 
             # v1.6.1: Adaptive sleep - frame işlem süresini hesaba kat
             frame_start = time.perf_counter()
@@ -2794,13 +2940,18 @@ def ambilight_worker(config):
             try:
                 data = bytearray()
 
-                monitor = sct.monitors[led_idx] if 0 < led_idx < len(sct.monitors) else None
-                is_full = is_fullscreen(monitor) if IDLE_MODE or FULLSCREEN_MAX_BRIGHTNESS < 255 else False
+                idle_mode = linux_standby or (IDLE_MODE and portal_capture is None)
+                is_full = False
+                if portal_capture is None and (IDLE_MODE or FULLSCREEN_MAX_BRIGHTNESS < 255):
+                    monitor = sct.monitors[led_idx] if 0 < led_idx < len(sct.monitors) else None
+                    is_full = is_fullscreen(monitor)
 
-                if IDLE_MODE and not is_full:
+                if idle_mode and not is_full:
                     with timing.color():
-                        if IDLE_USE_WINDOWS_COLOR:
+                        if IDLE_USE_WINDOWS_COLOR and portal_capture is None:
                             current_color = get_windows_accent_color()
+                        elif linux_standby and use_linux_color:
+                            current_color = portal_capture.system_accent_color() or IDLE_COLOR
                         else:
                             current_color = IDLE_COLOR
 
@@ -2811,17 +2962,17 @@ def ambilight_worker(config):
                         b = int(ib * b_ratio)
                         data = solid_frame(r, g, b, TOTAL_LEDS)
                 elif not multi_device_mode:
-                    brightness = FULLSCREEN_MAX_BRIGHTNESS if is_full else 255
+                    brightness = linux_brightness if portal_capture is not None else (FULLSCREEN_MAX_BRIGHTNESS if is_full else 255)
                     with timing.color():
                         data = grab_edge_frame(TOP_LEDS, BOTTOM_LEDS, LEFT_LEDS, RIGHT_LEDS,
                                                EDGE_WIDTH, EDGE_OFFSET, frame_capture, led_idx, brightness)
 
                 if multi_device_mode:
-                    multi_brightness = FULLSCREEN_MAX_BRIGHTNESS if is_full else 255
-                    for multi_device in active_multi_devices:
+                    multi_brightness = linux_brightness if portal_capture is not None else (FULLSCREEN_MAX_BRIGHTNESS if is_full else 255)
+                    for multi_device in stream_devices:
                         timing.target = multi_device['id'], multi_device['ip'], multi_device['port']
                         with timing.color():
-                            if IDLE_MODE and not is_full:
+                            if idle_mode and not is_full:
                                 multi_data = solid_frame(r, g, b, expected_stream_led_count(multi_device))
                             else:
                                 multi_data = build_device_frame(multi_device, EDGE_WIDTH, EDGE_OFFSET,
@@ -2831,13 +2982,13 @@ def ambilight_worker(config):
                         send_stream_frame(timing, multi_data)
                         device_overview.record_frame(multi_device['id'], multi_device['ip'],
                                                      multi_device['port'], multi_data,
-                                                     'solid' if IDLE_MODE and not is_full else 'stream',
+                                                     'solid' if idle_mode and not is_full else 'stream',
                                                      strips=stream_strips(multi_device))
                         packets_sent += 1
                 else:
                     send_stream_frame(timing, data)
                     device_overview.record_frame('legacy-primary', WEMOS_IP, WEMOS_PORT, data,
-                                                 'solid' if IDLE_MODE and not is_full else 'stream')
+                                                 'solid' if idle_mode and not is_full else 'stream')
                     packets_sent += 1
                 fps_counter += 1
 
@@ -2897,6 +3048,8 @@ def ambilight_worker(config):
                 # v1.6.2: Adaptive sleep - timeBeginPeriod(1) sayesinde 1ms hassasiyetle uyuyabiliriz
                 time.sleep(frame_delay(frame_start, time.perf_counter(), sleep_time))
 
+            except CaptureUnavailable:
+                time.sleep(0.05)
             except Exception as e:
                 details = frame_error_details(e, timing)
                 errors += 1
@@ -2952,7 +3105,7 @@ def ambilight_worker(config):
         set_connection_target(WEMOS_IP, WEMOS_PORT, active=False)
         if sock:
             sock.close()
-        if sct:
+        if sct and portal_capture is None:
             sct.close()
 
 # ============================================================
@@ -2985,17 +3138,30 @@ def diagnostic_devices():
     return result
 
 
+def stop_linux_backend(_signum, _frame):
+    global running
+    running = False
+
+
 def main():
     """Ana program"""
-    global running, ambilight_thread, icon
-    monitor_catalog.refresh(get_available_monitors)
+    global running, ambilight_thread, icon, wayland_capture
+    if IS_LINUX:
+        from wayland_capture import WaylandCapture
+        signal.signal(signal.SIGTERM, stop_linux_backend)
+        wayland_capture = WaylandCapture(user_data_directory() / 'wayland-monitors.json',
+                                         monitor_catalog.replace, log)
+    else:
+        monitor_catalog.refresh(get_available_monitors)
     
     print("\n" + "="*60)
-    print(f"  AMBILIGHT PC v{APP_VERSION} - Windows (port {BACKEND_PORT})")
+    print(f"  AMBILIGHT PC v{APP_VERSION} - {'Linux' if IS_LINUX else 'Windows'} (port {BACKEND_PORT})")
     print("="*60)
     
     # Konfigürasyonu yükle
     config = load_config()
+    if IS_LINUX and config and select_primary_wemos(config):
+        save_config(config)
 
     if not config:
         print("\n⚠ Konfigürasyon bulunamadı. Varsayılan ayarlarla başlatılıyor...")
@@ -3072,7 +3238,8 @@ def main():
     # Kullanıcı görev yöneticisinden kapatırsa tekrar açılmaz.
     
     # Ambilight thread'ini başlat
-    running = True
+    if not IS_LINUX:
+        running = True
     log_history.start_stream_writer()
     wfp_diagnostics.start()
     ambilight_thread = threading.Thread(target=ambilight_worker, args=(config,), name=STREAM_THREAD, daemon=False)
@@ -3086,6 +3253,8 @@ def main():
     diagnostic_thread.start()
     log.info('LuxEdge PC arka ucu başlatıldı', extra={'code': 'pc_started'})
     try:
+        if IS_LINUX and running and web_server and not CAPTURE_TOKEN:
+            wayland_capture.start()
         # Sistem tepsi ikonunu oluştur (--no-tray argümanı yoksa)
         no_tray = '--no-tray' in sys.argv
         if not no_tray and PYSTRAY_AVAILABLE:
@@ -3098,6 +3267,8 @@ def main():
             _run_console_mode(config, TOTAL_LEDS, WEMOS_IP, WEMOS_PORT, FPS)
     finally:
         running = False
+        if wayland_capture is not None:
+            wayland_capture.close()
         diagnostic_stop.set()
         windows_audit_session.close()
         diagnostic_thread.join(timeout=2)

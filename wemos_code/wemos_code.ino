@@ -7,8 +7,9 @@
 #include <ArduinoOTA.h>
 #include <ESP8266HTTPUpdateServer.h>
 #include <user_interface.h>
+#include "stream_recovery.h"
 
-#define FIRMWARE_VERSION "1.7.4"
+#define FIRMWARE_VERSION "1.8.0"
 #define UDP_PORT  7777
 #define DNS_PORT  53
 #define STATUS_BRIGHTNESS 64 // Sistem animasyonları: yaklaşık %25 güç
@@ -113,6 +114,12 @@ uint8_t lastWifiReason = 0;
 uint32_t invalidUdpCount = 0;
 uint32_t failedUdpReplyCount = 0;
 unsigned long lastUdpErrorReport = 0;
+unsigned long lastValidUdpTime = 0;
+StreamRecovery dataRecoveryStage = StreamRecovery::Wait;
+unsigned long recoveryStageStartedAt = 0;
+// Keep the automatic restart reason outside the RTC words used by the OTA bootloader.
+const uint32_t STREAM_RECOVERY_RTC_WORD = 96;
+const uint32_t STREAM_RECOVERY_MAGIC = 0x4c585243;
 
 void addDiagnostic(DiagnosticCode code, uint32_t arg = 0);
 
@@ -174,7 +181,12 @@ void replyUdp(bool discovery, const IPAddress& localIP) {
   } else {
     complete = Udp.write("PONG") == 4;
   }
-  if (!Udp.endPacket() || !complete) ++failedUdpReplyCount;
+  if (Udp.endPacket() && complete) {
+    lastValidUdpTime = millis();
+    dataRecoveryStage = StreamRecovery::Wait;
+  } else {
+    ++failedUdpReplyCount;
+  }
 }
 
 void reportUdpErrors() {
@@ -238,11 +250,6 @@ unsigned long lastHttpActivityTime = 0;// Son HTTP /status isteği zamanı
 unsigned int udpRebindCount = 0;      // Tanılama: UDP soketi kaç kez yenilendi
 unsigned int wifiRecoveryCount = 0;   // Tanılama: Wi-Fi kaç kez kurtarılmaya çalışıldı
 String bootResetReason = "unknown";  // ESP'nin bildirdiği son reset sebebi
-uint8_t dataRecoveryStage = 0;        // 0=normal, 1=UDP yenilendi, 2=Wi-Fi yenilendi
-
-const unsigned long UDP_RECOVERY_DELAY_MS = 5000UL;
-const unsigned long WIFI_RECOVERY_DELAY_MS = 20000UL;
-const unsigned long RESTART_RECOVERY_DELAY_MS = 60000UL;
 
 // EEPROM adresleri
 // 0..63    SSID
@@ -1252,6 +1259,16 @@ void setup() {
   delay(100);
 
   bootResetReason = ESP.getResetReason();
+  uint32_t recoveryMarker = 0;
+  if (ESP.rtcUserMemoryRead(STREAM_RECOVERY_RTC_WORD, &recoveryMarker, sizeof(recoveryMarker))
+      && recoveryMarker == STREAM_RECOVERY_MAGIC) {
+    recoveryMarker = 0;
+    ESP.rtcUserMemoryWrite(STREAM_RECOVERY_RTC_WORD, &recoveryMarker, sizeof(recoveryMarker));
+    const auto* reset = ESP.getResetInfoPtr();
+    if (reset && reset->reason == REASON_SOFT_RESTART) {
+      bootResetReason += " (LuxEdge stream recovery)";
+    }
+  }
   bootResetReason.replace("\\", "/");
   bootResetReason.replace("\"", "'");
   setupDiagnostics();
@@ -1440,10 +1457,13 @@ void loop() {
           }
           streamDisplayState = StreamDisplayState::ShowingFrame;
           lastDataTime = appliedAt;
+          lastValidUdpTime = appliedAt;
           receivingData = true;
           hasReceivedLedData = true;
-          if (dataRecoveryStage) addDiagnostic(DIAG_STREAM_RESUMED, dataRecoveryStage);
-          dataRecoveryStage = 0;
+          if (dataRecoveryStage != StreamRecovery::Wait) {
+            addDiagnostic(DIAG_STREAM_RESUMED, static_cast<uint8_t>(dataRecoveryStage));
+          }
+          dataRecoveryStage = StreamRecovery::Wait;
         } else if (!isSleepMode) {
           ++invalidUdpCount;
         }
@@ -1468,14 +1488,20 @@ void loop() {
     // Daha önce veri akışı varken bağlantı sessizce takılırsa kademeli kurtarma uygula.
     // İlk açılışta veya PC uygulaması hiç bağlanmamışsa bu blok çalışmaz.
     if (hasReceivedLedData && expectsStream) {
-      unsigned long dataAge = now - lastDataTime;
+      const unsigned long dataAge = now - lastDataTime;
+      const unsigned long udpAge = now - lastValidUdpTime;
+      const unsigned long httpAge = lastHttpActivityTime ? now - lastHttpActivityTime : dataAge;
+      const auto action = nextStreamRecovery(dataRecoveryStage, dataAge, udpAge, min(udpAge, httpAge),
+                                             now - recoveryStageStartedAt);
 
-      if (dataAge >= RESTART_RECOVERY_DELAY_MS && dataRecoveryStage == 2) {
+      if (action == StreamRecovery::Restart) {
         Serial.println("LED verisi 60 saniyedir yok. Wemos bir kez yeniden baslatiliyor...");
         addDiagnostic(DIAG_STREAM_RESTART, dataAge);
+        uint32_t recoveryMarker = STREAM_RECOVERY_MAGIC;
+        ESP.rtcUserMemoryWrite(STREAM_RECOVERY_RTC_WORD, &recoveryMarker, sizeof(recoveryMarker));
         delay(100);
         ESP.restart();
-      } else if (dataAge >= WIFI_RECOVERY_DELAY_MS && dataRecoveryStage == 1) {
+      } else if (action == StreamRecovery::ReconnectWifi) {
         Serial.println("LED verisi 20 saniyedir yok. Wi-Fi baglantisi yenileniyor...");
         addDiagnostic(DIAG_STREAM_WIFI_RETRY, dataAge);
         Udp.stop();
@@ -1488,11 +1514,13 @@ void loop() {
         WiFi.begin(saved_ssid.c_str(), saved_password.c_str());
         wifiRecoveryCount++;
         lastReconnectAttempt = millis();
-        dataRecoveryStage = 2;
-      } else if (dataAge >= UDP_RECOVERY_DELAY_MS && dataRecoveryStage == 0) {
+        dataRecoveryStage = StreamRecovery::ReconnectWifi;
+        recoveryStageStartedAt = now;
+      } else if (action == StreamRecovery::RebindUdp) {
         addDiagnostic(DIAG_STREAM_UDP_RETRY, dataAge);
         restartUdpListener("5 saniyedir LED verisi yok");
-        dataRecoveryStage = 1;
+        dataRecoveryStage = StreamRecovery::RebindUdp;
+        recoveryStageStartedAt = now;
       }
     }
 

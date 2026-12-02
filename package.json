@@ -1,7 +1,7 @@
 {
     "name": "luxedge",
-    "version": "1.7.4",
-    "luxedgeVersion": "1.7.4",
+    "version": "1.8.0",
+    "luxedgeVersion": "1.8.0",
     "description": "LuxEdge - DIY Ambilight System for Monitor Backlighting",
     "author": {
         "name": "enboz",
@@ -11,7 +11,7 @@
     "scripts": {
         "start": "node launcher.js",
         "pack": "electron-builder --win --x64 --dir",
-        "dist": "electron-builder --win --x64"
+        "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Prepare"
     },
     "build": {
         "appId": "com.luxedge.app",
@@ -28,7 +28,7 @@
         ],
         "extraResources": [
             {
-                "from": "lush_backend.exe",
+                "from": "dist/backend/lush_backend.exe",
                 "to": "lush_backend.exe"
             },
             {

@@ -6,6 +6,10 @@ from time import perf_counter_ns
 import numpy as np
 
 
+class CaptureUnavailable(Exception):
+    """The requested monitor currently has no authorized frame."""
+
+
 class FrameCapture:
     """Reuse a monitor capture within one frame, never across frames."""
     def __init__(self, capture):

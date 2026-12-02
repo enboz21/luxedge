@@ -55,14 +55,13 @@ try {
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $projectRoot 'build\pyinstaller-cache'
     $env:ELECTRON_BUILDER_CACHE = Join-Path $projectRoot 'build\electron-builder-cache'
     Write-Host '[2/4] Guncel Python backend derleniyor...'
-    & $Python -m PyInstaller --onefile --noconsole --name lush_backend --clean --noconfirm --noupx --distpath dist\backend --workpath build\backend --specpath build ambilight_pc.py
+    & $Python -m PyInstaller --onefile --noconsole --name lush_backend --clean --noconfirm --noupx --exclude-module wayland_capture --exclude-module linux_wemos_discovery --distpath dist\backend --workpath build\backend --specpath build ambilight_pc.py
     if ($LASTEXITCODE -ne 0) { throw 'Backend build failed' }
-    Copy-Item -LiteralPath 'dist\backend\lush_backend.exe' -Destination 'lush_backend.exe' -Force
     Write-Host '[3/4] Electron ve Windows kurulum paketi derleniyor...'
     & .\node_modules\.bin\electron-builder.cmd --win --x64 --config.electronDist=node_modules/electron/dist
     if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
     Write-Host '[4/4] Paket icerigi dogrulaniyor...'
-    $builtHash = Get-Sha256 'lush_backend.exe'
+    $builtHash = Get-Sha256 'dist\backend\lush_backend.exe'
     $packagedHash = Get-Sha256 'dist\win-unpacked\resources\lush_backend.exe'
     if ($builtHash -ne $packagedHash) { throw 'Packaged backend hash mismatch' }
     if (Test-Path -LiteralPath 'dist\win-unpacked\resources\lush_backend') { throw 'Unexpected Linux backend in Windows package' }

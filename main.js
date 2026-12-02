@@ -4,7 +4,7 @@
 // ============================================================
 
 const { app, BrowserWindow, dialog, ipcMain, Tray, Menu, nativeImage } = require('electron');
-const { spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const http = require('http');
 const net = require('net');
 const path = require('path');
@@ -33,6 +33,8 @@ let incidentLogAction = false;
 let incidentLogWork = null;
 
 function logDirectory() {
+    if (IS_LINUX) return path.join(process.env.APPDATA || process.env.XDG_DATA_HOME
+        || path.join(app.getPath('home'), '.local', 'share'), 'LuxEdge');
     return path.join(process.env.APPDATA || app.getPath('appData'), 'LuxEdge');
 }
 
@@ -151,6 +153,7 @@ function rememberBackendOutput(text) {
 let tray = null;
 let shutdownPromise = null;
 const ownsInstance = app.requestSingleInstanceLock();
+const IS_LINUX = process.platform === 'linux';
 let PYTHON_PORT = Number(process.env.LUXEDGE_BACKEND_PORT || 8888);
 const PORT_PINNED = Boolean(process.env.LUXEDGE_BACKEND_PORT);
 const APP_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).luxedgeVersion;
@@ -158,6 +161,8 @@ const CONTROL_PANEL_FILE = path.join(__dirname, 'web_ui', 'index.html');
 const CONTROL_PANEL_URL = pathToFileURL(CONTROL_PANEL_FILE).href;
 const WINDOWS_DIAGNOSTICS_TOKEN = randomBytes(32).toString('hex');
 const LIVE_LOG_TOKEN = randomBytes(32).toString('hex');
+const CAPTURE_TOKEN = IS_LINUX ? randomBytes(32).toString('hex') : '';
+let requestedInitialCapture = false;
 const WINDOWS_DIAGNOSTICS_ENDPOINT = '/api/windows-diagnostics';
 const WINDOWS_DIAGNOSTICS_ROUTES = {
     status: { endpoint: WINDOWS_DIAGNOSTICS_ENDPOINT, method: 'GET', body: null },
@@ -190,6 +195,42 @@ let showOnReady = !(process.argv || []).includes(START_IN_TRAY);
 
 function loginOptions(args = [START_IN_TRAY]) {
     return { path: app.getPath('exe'), args };
+}
+
+function linuxAutostartFile() {
+    return path.join(process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'),
+        'autostart', 'com.luxedge.app.desktop');
+}
+
+function linuxAutostartEnabled() {
+    try {
+        const entry = fs.readFileSync(linuxAutostartFile(), 'utf8');
+        return !/^(?:Hidden=true|X-GNOME-Autostart-enabled=false)\s*$/mi.test(entry);
+    } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+    }
+}
+
+function setLinuxAutostart(enabled) {
+    const file = linuxAutostartFile();
+    if (!enabled) {
+        fs.rmSync(file, { force: true });
+        return;
+    }
+    const launcher = path.resolve(__dirname, '..', 'luxedge');
+    const argv = fs.existsSync(launcher) ? [launcher]
+        : [app.getPath('exe'), '--ozone-platform=wayland', '--class=com.luxedge.app', __dirname];
+    const command = [...argv, START_IN_TRAY].map(arg => {
+        if (/[\r\n]/.test(arg)) throw new Error('Geçersiz uygulama yolu');
+        return '"' + arg.replace(/[%\\`"$]/g, character =>
+            character === '%' ? '%%' : (character === '\\' ? '\\\\\\\\' : '\\\\' + character)) + '"';
+    }).join(' ');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temporary = file + '.tmp';
+    fs.writeFileSync(temporary, '[Desktop Entry]\nType=Application\nName=LuxEdge\n'
+        + 'Icon=com.luxedge.app\nTerminal=false\nExec=' + command + '\n', { mode: 0o600 });
+    fs.renameSync(temporary, file);
 }
 
 function autostartEnabled() {
@@ -299,7 +340,12 @@ function startPython() {
 
         let executable, args, cwd;
 
-        if (app.isPackaged) {
+        if (IS_LINUX) {
+            cwd = __dirname;
+            executable = '/usr/bin/python3';
+            const compiled = path.join(__dirname, 'ambilight_pc.pyc');
+            args = [fs.existsSync(compiled) ? compiled : path.join(__dirname, 'ambilight_pc.py'), '--no-tray'];
+        } else if (app.isPackaged) {
             // Paketlenmiş mod
             executable = path.join(process.resourcesPath, 'lush_backend.exe');
             args = ['--no-tray'];
@@ -327,6 +373,7 @@ function startPython() {
                 ...process.env, PYTHONUNBUFFERED: "1", LUXEDGE_BACKEND_PORT: String(PYTHON_PORT),
                 LUXEDGE_WINDOWS_DIAGNOSTICS_TOKEN: WINDOWS_DIAGNOSTICS_TOKEN,
                 LUXEDGE_LIVE_LOG_TOKEN: LIVE_LOG_TOKEN,
+                ...(IS_LINUX ? { LUXEDGE_CAPTURE_TOKEN: CAPTURE_TOKEN } : {}),
             },
             windowsHide: true,
             detached: false
@@ -409,13 +456,23 @@ function killPython() {
     return new Promise(resolve => {
         let finished = false;
         let killer;
+        let timer;
         const finish = () => {
             if (finished) return;
             finished = true;
             clearTimeout(timer);
             resolve();
         };
-        const timer = setTimeout(() => {
+        if (IS_LINUX) {
+            timer = setTimeout(() => {
+                child.kill('SIGKILL');
+                finish();
+            }, 5000);
+            child.once('exit', finish);
+            child.kill('SIGTERM');
+            return;
+        }
+        timer = setTimeout(() => {
             if (killer) killer.kill();
             console.error('[LuxEdge] Backend kapatma zaman aşımı');
             finish();
@@ -475,10 +532,14 @@ function createWindow() {
     mainWindow.loadFile(CONTROL_PANEL_FILE);
 
     mainWindow.once('ready-to-show', () => {
-        if (showOnReady || !tray) showControlPanel();
+        if (showOnReady || (!tray && !IS_LINUX)) showControlPanel();
+        if (IS_LINUX && !requestedInitialCapture && !app.isQuitting) {
+            requestedInitialCapture = true;
+            startLinuxCapture().catch(error => console.warn('[LuxEdge] Ekran paylaşımı:', error.message));
+        }
     });
 
-    // X butonuna basılınca tepsiye küçült
+    // Keep the backend and any capture session running while the window is hidden.
     mainWindow.on('close', (event) => {
         if (!app.isQuitting) {
             event.preventDefault();
@@ -568,6 +629,13 @@ function trustedControlPanelFrame(event) {
     const contents = mainWindow.webContents;
     const frame = event.senderFrame;
     return event.sender === contents && frame === contents.mainFrame && frame?.url === CONTROL_PANEL_URL;
+}
+
+function startLinuxCapture(reselect = false) {
+    const endpoint = reselect ? '/api/capture/reselect' : '/api/capture/start';
+    return pythonRequest(endpoint, 'POST', null, 3000, {
+        'X-LuxEdge-Capture-Token': CAPTURE_TOKEN,
+    });
 }
 
 function readLiveLogJournal(since, through, after) {
@@ -730,6 +798,46 @@ function registerIpcHandlers() {
         ? windowsDiagnosticsRequest('status') : { state: 'unavailable', reason: 'untrusted_frame' });
     ipcMain.handle('windows-diagnostics-start', startWindowsDiagnostics);
     ipcMain.handle('windows-diagnostics-stop', stopWindowsDiagnostics);
+    if (IS_LINUX) {
+        ipcMain.handle('get-linux-paths', event => trustedControlPanelFrame(event) ? {
+            settings: path.join(logDirectory(), 'ambilight_config.json'), logs: logDirectory(),
+        } : null);
+        ipcMain.handle('test-linux-network', async event => {
+            if (!trustedControlPanelFrame(event)) return null;
+            const status = await pythonGet('/api/status', 3000);
+            if (!net.isIPv4(status.wemos_ip)) return { message: 'Ana Wemos için bir IPv4 adresi seç.' };
+            const target = status.wemos_ip;
+            const [connection, route] = await Promise.all([
+                pythonGet('/api/test-wemos-connection', 7000),
+                new Promise(resolve => {
+                    execFile('ip', ['-j', '-4', 'route', 'get', target], { timeout: 1500 }, (error, stdout) => {
+                        if (error) return resolve(null);
+                        try { resolve(JSON.parse(stdout)[0] || null); }
+                        catch { resolve(null); }
+                    });
+                }),
+            ]);
+            return { target, route, connection };
+        });
+        ipcMain.handle('enable-fullscreen-detection', event => {
+            if (!trustedControlPanelFrame(event)) return false;
+            return new Promise(resolve => {
+                execFile('gnome-extensions', ['enable', 'luxedge-fullscreen@enboz21.github.com'],
+                    { timeout: 4000 }, error => resolve(!error));
+            });
+        });
+        ipcMain.handle('exit-app', async event => {
+            if (!trustedControlPanelFrame(event)) return;
+            await requestQuit();
+        });
+        ipcMain.handle('capture-start', async event => {
+            if (!trustedControlPanelFrame(event) || !mainWindow.isVisible() || app.isQuitting) {
+                return { success: false };
+            }
+            try { return await startLinuxCapture(true); }
+            catch { return { success: false }; }
+        });
+    }
     ipcMain.handle('refresh-monitors', async () => {
         try { return await pythonPost('/api/monitors/refresh', {}, 5000); }
         catch (error) { return { success: false, message: 'Monitör listesi güncellenemedi.' }; }
@@ -873,10 +981,16 @@ function registerIpcHandlers() {
     });
 
     // Otomatik Başlatma (Sadece Electron — backend'i Electron başlatır)
-    ipcMain.handle('get-autostart', () => ({ enabled: autostartEnabled() }));
+    ipcMain.handle('get-autostart', () => IS_LINUX
+        ? { enabled: linuxAutostartEnabled() } : { enabled: autostartEnabled() });
     ipcMain.handle('set-autostart', (event, enabled) => {
         try {
-            app.setLoginItemSettings({ ...loginOptions(), openAtLogin: enabled });
+            if (IS_LINUX) {
+                if (!trustedControlPanelFrame(event) || typeof enabled !== 'boolean') return { success: false };
+                setLinuxAutostart(enabled);
+            } else {
+                app.setLoginItemSettings({ ...loginOptions(), openAtLogin: enabled });
+            }
             return { success: true, enabled };
         } catch (error) { return { success: false, message: error.message }; }
     });
@@ -904,7 +1018,7 @@ app.whenReady().then(async () => {
     console.log('[LuxEdge] Başlatılıyor...');
 
     // Otomatik başlatma durumunu logla
-    try { migrateAutostart(); }
+    try { if (!IS_LINUX) migrateAutostart(); }
     catch (error) { console.warn('[LuxEdge] Başlangıç kaydı güncellenemedi:', error.message); }
 
     registerIpcHandlers();
@@ -915,7 +1029,7 @@ app.whenReady().then(async () => {
     }
     await startPython();
     if (app.isQuitting) return;
-    createTray();
+    if (!IS_LINUX) createTray();
     createWindow();
 
     app.on('activate', () => {
