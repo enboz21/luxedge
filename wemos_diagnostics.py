@@ -155,10 +155,11 @@ class DevicePoll:
 
 
 class WemosDiagnostics:
-    def __init__(self, log, log_history, devices, *, wfp_submit=None):
+    def __init__(self, log, log_history, devices, *, wfp_submit=None, on_status=None):
         self.log = log
         self.devices = devices
         self.wfp_submit = wfp_submit
+        self.on_status = on_status
         self.states = {}
         self.saved = {}
         for row in log_history:
@@ -336,6 +337,8 @@ class WemosDiagnostics:
                 error.close()
             return {}
         received_at = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+        if self.on_status is not None:
+            self.on_status(ip, status)
         measurements = status_measurements(status)
         if measurements:
             state.status_sample = {'received_at': received_at, **measurements}

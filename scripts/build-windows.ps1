@@ -6,12 +6,6 @@ function Test-Python([string]$Executable) {
         return $LASTEXITCODE -eq 0
     } catch { return $false }
 }
-function Get-Sha256([string]$File) {
-    $stream = [System.IO.File]::OpenRead((Join-Path $projectRoot $File))
-    $hasher = [System.Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '') }
-    finally { $stream.Dispose(); $hasher.Dispose() }
-}
 $projectRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $projectRoot
 try {
@@ -34,7 +28,7 @@ try {
     }
     if ($Prepare) {
         Write-Host '[1/4] Derleme bagimliliklari kontrol ediliyor...'
-        & $Python -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in 'mss numpy PIL pystray PyInstaller'.split()) else 1)"
+        & $Python -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in 'mss numpy PIL'.split()) else 1)"
         if ($LASTEXITCODE -ne 0) {
             # Missing dependencies are installed only into the project environment.
             $localPython = Join-Path $projectRoot '.venv\Scripts\python.exe'
@@ -43,35 +37,30 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw 'Proje Python ortami olusturulamadi.' }
             }
             $Python = $localPython
-            & $Python -m pip install -r requirements.txt pyinstaller
+            & $Python -m pip install -r requirements.txt
             if ($LASTEXITCODE -ne 0) { throw 'Python bagimliliklari yuklenemedi.' }
         }
-        if (-not (Test-Path -LiteralPath 'node_modules\.bin\electron-builder.cmd') -or
+        if (-not (Test-Path -LiteralPath 'node_modules\koffi\build\koffi\win32_x64\koffi.node') -or
+            -not (Test-Path -LiteralPath 'node_modules\.bin\electron-builder.cmd') -or
             -not (Test-Path -LiteralPath 'node_modules\electron\dist\electron.exe')) {
             & npm.cmd ci
             if ($LASTEXITCODE -ne 0) { throw 'Electron bagimliliklari yuklenemedi.' }
         }
     }
-    $env:PYINSTALLER_CONFIG_DIR = Join-Path $projectRoot 'build\pyinstaller-cache'
     $env:ELECTRON_BUILDER_CACHE = Join-Path $projectRoot 'build\electron-builder-cache'
     Write-Host '[2/4] Guncel Python backend derleniyor...'
-    & $Python -m PyInstaller --onefile --noconsole --name lush_backend --clean --noconfirm --noupx --exclude-module wayland_capture --exclude-module linux_wemos_discovery --distpath dist\backend --workpath build\backend --specpath build ambilight_pc.py
+    & $Python scripts/package-backend.py
     if ($LASTEXITCODE -ne 0) { throw 'Backend build failed' }
     Write-Host '[3/4] Electron ve Windows kurulum paketi derleniyor...'
     & .\node_modules\.bin\electron-builder.cmd --win --x64 --config.electronDist=node_modules/electron/dist
     if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
     Write-Host '[4/4] Paket icerigi dogrulaniyor...'
-    $builtHash = Get-Sha256 'dist\backend\lush_backend.exe'
-    $packagedHash = Get-Sha256 'dist\win-unpacked\resources\lush_backend.exe'
-    if ($builtHash -ne $packagedHash) { throw 'Packaged backend hash mismatch' }
-    if (Test-Path -LiteralPath 'dist\win-unpacked\resources\lush_backend') { throw 'Unexpected Linux backend in Windows package' }
     & $Python scripts/verify-package.py
     if ($LASTEXITCODE -ne 0) { throw 'Backend kaynak dogrulamasi basarisiz.' }
     & node.exe scripts/verify-asar.js
     if ($LASTEXITCODE -ne 0) { throw 'Arayuz paket dogrulamasi basarisiz.' }
     $version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).luxedgeVersion
     Get-Item -LiteralPath "dist\LuxEdge Setup $version.exe" | Select-Object FullName, Length
-    Write-Output "Verified backend SHA256: $builtHash"
 } finally {
     Pop-Location
 }

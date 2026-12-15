@@ -16,16 +16,18 @@ class FrameCapture:
         self.capture = capture
         self.monitors = capture.monitors
         self.frames = {}
+        self.edge_packets = {}
         self.capture_ns = 0
         self.failed_grab = None
 
     def begin_frame(self):
         self.frames.clear()
+        self.edge_packets.clear()
         self.capture_ns = 0
         self.failed_grab = None
 
     def grab(self, monitor):
-        key = tuple(monitor.get(k) for k in ('left', 'top', 'width', 'height'))
+        key = tuple(monitor.get(k) for k in ('index', 'left', 'top', 'width', 'height'))
         if key not in self.frames:
             started = perf_counter_ns()
             try:
@@ -95,23 +97,30 @@ def edge_plan(h, w, top, bottom, left, right, width, offset):
             continue
         length = h if axis == 1 else w
         boundaries = np.arange(count + 1, dtype=np.int64) * length // count
-        plans.append((axis, start, stop, boundaries, reverse))
+        thickness = len(range(*slice(start, stop).indices(w if axis == 1 else h)))
+        # Empty regions sum to zero (more LEDs than pixels, or outside the screen).
+        sizes = np.maximum(1, np.diff(boundaries) * thickness).astype(np.uint64)
+        plans.append((axis, start, stop, boundaries, reverse, sizes))
     return plans
 
 
 def edge_rgb(screenshot, top, bottom, left, right, width, offset):
     h, w = screenshot.height, screenshot.width
-    rgb = np.frombuffer(screenshot.raw, dtype=np.uint8).reshape(h, w, 4)[:, :, 2::-1]
+    bgra = np.frombuffer(screenshot.raw, dtype=np.uint8).reshape(h, w, 4)
     result = []
-    for axis, start, stop, bounds, reverse in edge_plan(h, w, top, bottom, left, right, width, offset):
-        strip = rgb[:, start:stop] if axis == 1 else rgb[start:stop, :]
-        sums = strip.sum(axis=axis, dtype=np.uint64)
-        prefix = np.concatenate((np.zeros((1, 3), dtype=np.uint64), sums.cumsum(axis=0)))
+    for axis, start, stop, bounds, reverse, sizes in edge_plan(h, w, top, bottom, left, right, width, offset):
+        # Sum contiguous BGRA rows before reversing channels. For narrow
+        # vertical strips, reducing each channel separately avoids strided RGB sums.
+        if axis == 0:
+            sums = bgra[start:stop].sum(axis=0, dtype=np.uint32)[:, 2::-1]
+        else:
+            strip = bgra[:, start:stop]
+            sums = np.stack([strip[:, :, i].sum(axis=1, dtype=np.uint32) for i in (2, 1, 0)], axis=1)
+        prefix = np.empty((len(sums) + 1, 3), dtype=np.uint64)
+        prefix[0] = 0
+        np.cumsum(sums, axis=0, dtype=np.uint64, out=prefix[1:])
         totals = prefix[bounds[1:]] - prefix[bounds[:-1]]
-        sizes = (np.diff(bounds) * strip.shape[axis]).astype(np.uint64)
-        colors = np.zeros((len(sizes), 3), dtype=np.uint8)
-        valid = sizes > 0
-        colors[valid] = totals[valid] // sizes[valid, None]
+        colors = (totals // sizes[:, None]).astype(np.uint8)
         if reverse:
             colors = colors[::-1]
         result.append(colors)

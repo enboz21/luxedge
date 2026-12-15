@@ -52,6 +52,23 @@ function fixture(owns = true, options = {}) {
     });
     const timers = new Map();
     const spawned = [];
+    const shutdown = [];
+    function backend() {
+        const proc = new EventEmitter();
+        proc.stdout = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.pid = 4321;
+        proc.postMessage = message => shutdown.push({ proc, message });
+        proc.kill = () => calls.push('kill-helper');
+        return proc;
+    }
+    const utilityProcess = {
+        fork(...args) {
+            const proc = backend();
+            spawned.push({ args, proc });
+            return proc;
+        },
+    };
     const processMock = new EventEmitter();
     processMock.env = { APPDATA: options.appData || 'MockAppData' };
     processMock.argv = options.argv || [];
@@ -59,20 +76,11 @@ function fixture(owns = true, options = {}) {
     processMock.resourcesPath = path.resolve(__dirname, '..');
     const context = vm.createContext({
         require(name) {
-            if (name === 'electron') return { app, BrowserWindow: Window, Tray, dialog: options.dialog,
+            if (name === 'electron') return { app, utilityProcess, BrowserWindow: Window, Tray, dialog: options.dialog,
                 Menu: { buildFromTemplate: template => template },
                 nativeImage: { createFromBitmap: () => ({}) },
                 ipcMain: { handle: (name, handler) => handlers.set(name, handler) } };
-            if (name === 'child_process') return { spawn: (...args) => {
-                const proc = new EventEmitter();
-                proc.stdout = new EventEmitter();
-                proc.stderr = new EventEmitter();
-                proc.pid = 4321;
-                proc.exitCode = null;
-                proc.kill = () => calls.push('kill-helper');
-                spawned.push({ args, proc });
-                return proc;
-            } };
+            if (name === 'child_process') return { spawn: () => assert.fail('Unexpected executable') };
             if (name === 'http') throw new Error('Real network forbidden');
             if (name === 'fs' && !options.appData) {
                 return { ...fs, mkdirSync: () => {}, appendFileSync: () => {} };
@@ -80,7 +88,7 @@ function fixture(owns = true, options = {}) {
             return require(name);
         },
         console: { log() {}, error() {}, warn() {} }, process: processMock,
-        Buffer, __dirname: path.resolve(__dirname, '..'),
+        Buffer, backend, __dirname: path.resolve(__dirname, '..'),
         setTimeout(fn, delay) { const id = timers.size + 1; timers.set(id, { fn, delay }); return id; },
         clearTimeout(id) { timers.delete(id); },
     });
@@ -90,7 +98,7 @@ function fixture(owns = true, options = {}) {
         ? options.http || new Proxy({}, { get() { throw new Error('Network forbidden'); } })
         : baseRequire(name);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8'), context);
-    return { app, context, calls, spawned, timers, readyCalls, windows, trays, loginWrites, loginReads, handlers };
+    return { app, context, calls, spawned, shutdown, timers, readyCalls, windows, trays, loginWrites, loginReads, handlers };
 }
 
 function diagnosticsBridgeFixture(replies, showMessage) {
@@ -122,7 +130,7 @@ function diagnosticsBridgeFixture(replies, showMessage) {
         }
     };
     const f = fixture(true, { http, dialog });
-    vm.runInContext('createWindow(); mainWindow.show(); registerIpcHandlers(); pythonProcess = { pid: 1234, exitCode: null };', f.context);
+    vm.runInContext('createWindow(); mainWindow.show(); registerIpcHandlers(); pythonProcess = backend();', f.context);
     const window = f.windows[0];
     const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
     return { ...f, event, requests, dialogs };
@@ -192,7 +200,7 @@ test('Windows diagnostics checks restoration before shutting down the backend', 
     const closing = vm.runInContext('requestQuit()', f.context);
     for (let poll = 0; poll < 2; poll++) {
         await new Promise(setImmediate);
-        assert.equal(f.spawned.length, 0);
+        assert.equal(f.shutdown.length, 0);
         const [timerId, timer] = [...f.timers][0];
         assert.equal(timer.delay, 1000);
         f.timers.delete(timerId);
@@ -202,8 +210,8 @@ test('Windows diagnostics checks restoration before shutting down the backend', 
     assert.deepEqual(f.requests.slice(-3).map(request => request.path), [
         '/api/windows-diagnostics/stop', '/api/windows-diagnostics', '/api/windows-diagnostics'
     ]);
-    assert.equal(f.spawned.length, 1);
-    f.spawned[0].proc.emit('close', 0);
+    assert.equal(f.shutdown.length, 1);
+    f.shutdown[0].proc.emit('exit', 0);
     await closing;
     assert.deepEqual(f.calls, ['exit']);
 });
@@ -223,8 +231,8 @@ test('Windows diagnostics shutdown stops polling at the restore deadline and rec
     await new Promise(setImmediate);
     assert.equal(f.requests.filter(request => request.method === 'GET').length, 4);
     assert.equal(vm.runInContext("readElectronLogs().at(-1).code", f.context), 'WINDOWS_DIAGNOSTICS_SHUTDOWN');
-    assert.equal(f.spawned.length, 1);
-    f.spawned[0].proc.emit('close');
+    assert.equal(f.shutdown.length, 1);
+    f.shutdown[0].proc.emit('exit');
     await closing;
 });
 
@@ -748,17 +756,15 @@ test('Linux hides the window without ending capture and can exit explicitly', as
 
 test('shutdown targets only owned PID, waits asynchronously and is idempotent', async () => {
     const f = fixture();
-    vm.runInContext('pythonProcess = { pid: 1234, exitCode: null }', f.context);
+    vm.runInContext('pythonProcess = backend()', f.context);
     const done = vm.runInContext('requestQuit(true)', f.context);
     const again = vm.runInContext('requestQuit(true)', f.context);
     assert.equal(done, again);
-    assert.equal(f.spawned.length, 1);
-    const { args, proc } = f.spawned[0];
-    assert.equal(args[0], 'taskkill');
-    assert.deepEqual(Array.from(args[1]), ['/pid', '1234', '/f', '/t']);
-    assert.equal(args[2].windowsHide, true);
+    assert.equal(f.shutdown.length, 1);
+    assert.equal(f.shutdown[0].message, 'shutdown');
+    assert.equal(f.spawned.length, 0);
     assert.equal(f.calls.length, 0);
-    proc.emit('close', 0);
+    f.shutdown[0].proc.emit('exit', 0);
     await done;
     assert.deepEqual(f.calls, ['relaunch', 'exit']);
     assert.equal(f.timers.size, 0);
@@ -773,7 +779,7 @@ test('shutdown with no backend does not kill other processes', async () => {
 
 test('shutdown timeout is bounded', async () => {
     const f = fixture();
-    vm.runInContext('pythonProcess = { pid: 1234, exitCode: null }', f.context);
+    vm.runInContext('pythonProcess = backend()', f.context);
     const done = vm.runInContext('requestQuit()', f.context);
     const timeout = [...f.timers.values()][0];
     assert.equal(timeout.delay, 5000);
@@ -787,12 +793,12 @@ test('backend startup does not kill processes by image name; launch failure sett
     const pending = vm.runInContext('startPython()', f.context);
     assert.equal(f.spawned.length, 1);
     const { args, proc } = f.spawned[0];
-    assert.notEqual(args[0], 'taskkill');
-    assert.equal(args[2].windowsHide, true);
-    assert.equal(args[2].detached, false);
+    assert.equal(path.basename(args[0]), 'backend_host.js');
+    assert.equal(args[2].serviceName, 'LuxEdge Backend');
+    assert.equal(args[2].stdio, 'pipe');
     assert.equal(args[2].env.LUXEDGE_WINDOWS_DIAGNOSTICS_TOKEN, vm.runInContext('WINDOWS_DIAGNOSTICS_TOKEN', f.context));
     proc.emit('error', new Error('simulated missing runtime'));
-    proc.emit('close', -1);
+    proc.emit('exit', -1);
     [...f.timers.values()][0].fn();
     assert.equal(await pending, false);
     await vm.runInContext('killPython()', f.context);
@@ -928,4 +934,17 @@ test('backend port avoids a port held by another LuxEdge and is handed to the ba
     } finally {
         blocker.close();
     }
+});
+
+test('Linux tray opens the hidden panel and has the Windows menu actions', () => {
+    const linux = fixture(true, { platform: 'linux' });
+    const windows = fixture(true);
+    for (const f of [linux, windows]) vm.runInContext('createTray(); createWindow()', f.context);
+    const labels = f => Array.from(f.trays[0].menu, entry => entry.label);
+    assert.deepEqual(labels(linux), labels(windows));
+    linux.trays[0].emit('click');
+    assert.equal(linux.windows[0].isVisible(), true);
+    linux.windows[0].hide();
+    linux.trays[0].menu[0].click();
+    assert.equal(linux.windows[0].isVisible(), true);
 });

@@ -55,21 +55,4 @@ içindeki yerleşimi de bağlantı kapsamını değiştirmemek için korundu.
 - Kenar yakalama için 18 yapay görüntü senaryosu eşleşti. Üretim yakalama
   yolu değiştirilmedi; ayrıntılar `EDGE_CAPTURE_RESEARCH.md` dosyasındadır.
 
-## Windows paketi
-
-- Dosya: `dist/LuxEdge Setup 1.6.4.exe` — 100.671.204 bayt.
-- Kurulum SHA256: `88dbacef5bad263a612d44eefe917b1a63f3d3980bf1856ae77d2698724b6dbf`
-- Backend SHA256: `85304a6e96e219b794bef8ed7f8fa3c75fc86056d5bb8a7b48ca83685fe4d061`
-- Backend'in proje, derleme, unpacked paket ve kurulum arşivinden çıkartılan
-  kopyaları aynı. Python bytecode'u güncel kaynaklarla karşılaştırıldı.
-- Kurulumdan okunan ASAR içindeki ana süreç, preload, arayüz ve polling dosyaları
-  kaynaklarla aynı. Paket kaynakları arasında Linux binary'si yok.
-- Python 3.10.11, PyInstaller 6.21.0, Electron 28.3.3 ve electron-builder 24.13.3
-  kullanıldı. Eski `.venv` çalışmadığından `build/windows-venv` oluşturuldu;
-  mevcut kurulu Python bağımlılıkları kullanıldı, sistem paketleri değiştirilmedi.
-- Tekrar derleme: `scripts/build-windows.ps1`. Paket kontrol yardımcıları:
-  `scripts/verify-package.py` ve `scripts/verify-asar.js`.
-
-Gerçek ekran yakalama, Wemos/ağ, oyun, canlı performans ve kurulum testi yapılmadı.
-Windows takılmasının giderildiği veya gerçek CPU/GPU yükünün azaldığı bu aşamada
-doğrulanmış değildir. Bunlar sonraki canlı test aşamasında değerlendirilecektir.
+Güncel Windows paketini oluşturmak ve doğrulamak için [derleme adımlarını](../README.md#windowsta-çalıştırma-ve-paketleme) izleyin.

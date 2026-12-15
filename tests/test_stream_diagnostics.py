@@ -49,13 +49,17 @@ class StreamDiagnosticsTests(unittest.TestCase):
             calculations += 1
             if calculations == 1:
                 raise ValueError('RGB calculation failed')
-            return rgb(*args)
+            colors = rgb(*args)
+            colors[0, 0] = calculations  # Each successful frame must trigger a real send.
+            return colors
 
         def fake_send(payload, address):
             nonlocal sends
             sends += 1
             if sends <= 2:
-                raise OSError(10055, 'Buffers are full', None, 10055)
+                failure = OSError(10055, 'Buffers are full')
+                failure.winerror = 10055
+                raise failure
             self.assertEqual(address, ('192.0.2.7', 7779))
             return len(payload)
 
@@ -78,6 +82,8 @@ class StreamDiagnosticsTests(unittest.TestCase):
                 'wemos_connectivity_checker': lambda *args: None, 'edge_rgb': fake_edge_rgb,
             }.items():
                 stack.enter_context(mock.patch.object(backend, name, value))
+            if not hasattr(backend.ctypes, 'windll'):
+                stack.enter_context(mock.patch.object(backend.ctypes, 'windll', create=True))
             stack.enter_context(mock.patch.object(backend.ctypes.windll.winmm, 'timeBeginPeriod', return_value=1))
             self.handler.start_stream_writer()
             stack.callback(self.handler.stop_stream_writer)

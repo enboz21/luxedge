@@ -40,6 +40,26 @@ class WaylandTests(unittest.TestCase):
         with self.assertRaises(CaptureUnavailable):
             backend.grab_edge_frame(1, 0, 0, 0, 1, 0, capture, 2)
 
+    def test_repeated_sample_reuses_colors_until_brightness_or_frame_changes(self):
+        from wayland_capture import Screenshot
+        self.capture.descriptors = {1: {'index': 1, 'width': 2, 'height': 2}}
+        source = mock.Mock()
+        self.capture.sources = {1: source}
+        source.grab.return_value = Screenshot(2, 2, bytes((0, 0, 255, 255)) * 4)
+        capture = FrameCapture(self.capture)
+
+        def render(brightness):
+            capture.begin_frame()
+            return backend.grab_edge_frame(1, 0, 0, 0, 1, 0, capture, 1, brightness)
+
+        with mock.patch.object(backend, 'edge_rgb', wraps=backend.edge_rgb) as compute:
+            self.assertEqual(render(255), bytes((255, 0, 0)))
+            self.assertEqual(render(255), bytes((255, 0, 0)))
+            self.assertEqual(render(80), bytes((80, 0, 0)))
+            source.grab.return_value = Screenshot(2, 2, bytes((255, 0, 0, 255)) * 4)
+            self.assertEqual(render(80), bytes((0, 0, 80)))
+            self.assertEqual(compute.call_count, 3)
+
     def test_standby_defers_the_initial_capture_and_releases_an_active_session(self):
         self.capture.fullscreen = set()
         with mock.patch.object(self.capture, '_start_locked') as launch:

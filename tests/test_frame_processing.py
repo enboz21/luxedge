@@ -129,6 +129,8 @@ class FrameTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(backend.threading, 'Thread'))
             stack.enter_context(mock.patch.object(backend.time, 'perf_counter', side_effect=lambda: clock[0]))
             stack.enter_context(mock.patch.object(backend.time, 'sleep', side_effect=sleep))
+            if not hasattr(backend.ctypes, 'windll'):
+                stack.enter_context(mock.patch.object(backend.ctypes, 'windll', create=True))
             begin = stack.enter_context(mock.patch.object(backend.ctypes.windll.winmm, 'timeBeginPeriod', return_value=1 if timer_failure else 0))
             end = stack.enter_context(mock.patch.object(backend.ctypes.windll.winmm, 'timeEndPeriod'))
             backend.ambilight_worker(config)

@@ -34,7 +34,11 @@ class SingleWemosRegressionTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_current_single_wemos_config_round_trips_unchanged(self):
-        source_config = json.loads(Path("ambilight_config.json").read_text(encoding="utf-8"))
+        source_config = {
+            "wemos_ip": "192.0.2.10", "wemos_port": 7777, "led_monitor_index": 1,
+            "top_leds": 34, "bottom_leds": 0, "left_leds": 20, "right_leds": 20,
+            "idle_brightness": 15, "fps": 60,
+        }
 
         self.assertIn("wemos_ip", source_config)
         self.assertNotIn("wemos_devices", source_config)
@@ -205,6 +209,32 @@ class SingleWemosRegressionTests(unittest.TestCase):
 
         self.assertTrue(enabled["multi_device_enabled"])
         self.assertFalse(self.backend.set_multi_device_mode(enabled, False)["multi_device_enabled"])
+
+
+class DeviceListMigrationTests(unittest.TestCase):
+    def test_legacy_device_can_be_deleted_without_reappearing(self):
+        config = backend.migrate_devices({"wemos_ip": "192.0.2.3", "top_leds": 74,
+                                          "idle_brightness": 0, "edge_width": 15})
+        device, = config["wemos_devices"]
+        self.assertNotEqual(device["id"], "legacy-primary")
+        self.assertEqual(device["ambilight"]["idle_brightness"], 0)
+        self.assertEqual(device["ambilight"]["edge_width"], 15)
+        self.assertEqual(backend.migrate_devices(config), config)
+        remaining = backend.delete_wemos_device(config, device["id"])
+        self.assertEqual(backend.migrate_devices(remaining)["wemos_devices"], [])
+
+    def test_empty_start_and_independent_brightness(self):
+        config = backend.migrate_devices(None)
+        self.assertEqual(config["wemos_devices"], [])
+        for i, count in enumerate([50, 170], 1):
+            config, device = backend.create_wemos_device(config, {
+                "name": str(i), "ip": f"192.0.2.{i}", "leds": {"top": count}, "enabled": True,
+            })
+            defaults = backend.ambilight_settings(device)
+            self.assertEqual(defaults["idle_brightness"], 5)
+            self.assertAlmostEqual(defaults["brightness"] * count * .06 / 255, 1)
+        config, _ = backend.update_wemos_device(config, device["id"], {"ambilight": {"brightness": 165}})
+        self.assertEqual([backend.ambilight_settings(d)["brightness"] for d in config["wemos_devices"]], [85, 165])
 
 
 if __name__ == "__main__":

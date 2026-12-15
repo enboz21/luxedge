@@ -6,10 +6,13 @@
 #include <DNSServer.h> // Captive Portal için gerekli kütüphane
 #include <ArduinoOTA.h>
 #include <ESP8266HTTPUpdateServer.h>
+#include <LittleFS.h>
+#include <flash_hal.h>
 #include <user_interface.h>
 #include "stream_recovery.h"
+#include "led_stream.h"
 
-#define FIRMWARE_VERSION "1.8.0"
+#define FIRMWARE_VERSION "1.8.2-lx1"
 #define UDP_PORT  7777
 #define DNS_PORT  53
 #define STATUS_BRIGHTNESS 64 // Sistem animasyonları: yaklaşık %25 güç
@@ -101,8 +104,15 @@ struct DiagnosticEvent {
 constexpr uint32_t DIAGNOSTIC_CAPACITY = 32;
 constexpr uint32_t DIAGNOSTIC_BATCH = 8;
 constexpr unsigned long UDP_ERROR_REPORT_MS = 10000UL;
+constexpr size_t DIAGNOSTIC_HISTORY_FILE_LIMIT = 4096;
+constexpr unsigned long DIAGNOSTIC_HISTORY_WRITE_INTERVAL_MS = 5000UL;
+constexpr char DIAGNOSTIC_HISTORY_FILE[] = "/luxedge-events.log";
+constexpr char DIAGNOSTIC_HISTORY_PREVIOUS[] = "/luxedge-events.prev";
 DiagnosticEvent diagnosticEvents[DIAGNOSTIC_CAPACITY];
 uint32_t latestDiagnosticSeq = 0;
+uint32_t savedDiagnosticSeq = 0;
+unsigned long lastDiagnosticHistoryWrite = 0;
+bool diagnosticHistoryMounted = false;
 char diagnosticBootId[17];
 uint8_t diagnosticResetReason = 255;
 WiFiEventHandler wifiDisconnectedHandler;
@@ -126,6 +136,100 @@ void addDiagnostic(DiagnosticCode code, uint32_t arg = 0);
 void addDiagnostic(DiagnosticCode code, uint32_t arg) {
   diagnosticEvents[latestDiagnosticSeq % DIAGNOSTIC_CAPACITY] = {millis(), arg, code};
   ++latestDiagnosticSeq;
+}
+
+void mountDiagnosticHistory() {
+  const uint32_t start = FS_PHYS_ADDR;
+  const uint32_t size = FS_PHYS_SIZE;
+  const uint32_t flashSize = ESP.getFlashChipRealSize();
+  alignas(4) uint32_t words[64];
+  if (!size || size % sizeof(words) || start > flashSize || size > flashSize - start) return;
+
+  LittleFSConfig config;
+  config.setAutoFormat(false);
+  LittleFS.setConfig(config);
+  diagnosticHistoryMounted = LittleFS.begin();
+  if (diagnosticHistoryMounted) return;
+
+  // Initialize an unused partition only. Preserve existing data on a failed mount.
+  for (uint32_t offset = 0; offset < size; offset += sizeof(words)) {
+    if (!ESP.flashRead(start + offset, words, sizeof(words))) return;
+    for (uint32_t word : words) {
+      if (word != UINT32_MAX) return;
+    }
+    if (offset % 4096 == 0) yield();
+  }
+  diagnosticHistoryMounted = LittleFS.format() && LittleFS.begin();
+}
+
+const char* diagnosticHistoryName(DiagnosticCode code) {
+  switch (code) {
+    case DIAG_BOOT: return "boot_reset_reason";
+    case DIAG_WIFI_DISCONNECTED: return "wifi_disconnected_reason";
+    case DIAG_WIFI_READY: return "wifi_ready_outage_ms";
+    case DIAG_WIFI_CONNECT_FAILED: return "wifi_connect_failed_reason";
+    case DIAG_HOTSPOT: return "hotspot_started";
+    case DIAG_HOTSPOT_FAILED: return "hotspot_failed";
+    case DIAG_UDP_BIND_FAILED: return "udp_bind_failed_port";
+    case DIAG_FIRST_LED_FRAME_APPLIED: return "first_led_frame_count";
+    case DIAG_STREAM_IDLE_ENTERED: return "led_stream_lost_gap_ms";
+    case DIAG_STREAM_IDLE_EXITED: return "led_stream_returned_gap_ms";
+    case DIAG_STREAM_UDP_RETRY: return "recovery_udp_rebind_gap_ms";
+    case DIAG_STREAM_WIFI_RETRY: return "recovery_wifi_reconnect_gap_ms";
+    case DIAG_STREAM_RESTART: return "recovery_restart_gap_ms";
+    case DIAG_RESTART_REQUESTED: return "restart_requested";
+    default: return nullptr;
+  }
+}
+
+void flushDiagnosticHistory(bool force = false) {
+  const unsigned long now = millis();
+  const uint32_t latest = latestDiagnosticSeq;
+  if (!diagnosticHistoryMounted || savedDiagnosticSeq == latest ||
+      (!force && now - lastDiagnosticHistoryWrite < DIAGNOSTIC_HISTORY_WRITE_INTERVAL_MS)) return;
+  lastDiagnosticHistoryWrite = now;
+
+  File history;
+  if (latest - savedDiagnosticSeq > DIAGNOSTIC_CAPACITY) savedDiagnosticSeq = latest - DIAGNOSTIC_CAPACITY;
+  while (savedDiagnosticSeq != latest) {
+    const DiagnosticEvent entry = diagnosticEvents[savedDiagnosticSeq % DIAGNOSTIC_CAPACITY];
+    const char* name = diagnosticHistoryName(entry.code);
+    if (name) {
+      char line[96];
+      const int length = snprintf(line, sizeof(line), "%s\t%lu\t%s\t%lu\n",
+                                  diagnosticBootId, (unsigned long)entry.uptimeMs, name, (unsigned long)entry.arg);
+      if (length <= 0 || length >= int(sizeof(line))) return;
+      if (!history) history = LittleFS.open(DIAGNOSTIC_HISTORY_FILE, "a");
+      if (!history) return;
+      if (history.size() + length > DIAGNOSTIC_HISTORY_FILE_LIMIT) {
+        history.close();
+        if (!LittleFS.rename(DIAGNOSTIC_HISTORY_FILE, DIAGNOSTIC_HISTORY_PREVIOUS)) return;
+        history = LittleFS.open(DIAGNOSTIC_HISTORY_FILE, "a");
+      }
+      if (!history || history.write(reinterpret_cast<const uint8_t*>(line), length) != size_t(length)) return;
+    }
+    ++savedDiagnosticSeq;
+  }
+  if (history) history.close();
+}
+
+void handleDiagnosticHistory() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (isHotspotMode) {
+    server.send(404, "text/plain", "Connect to the configured Wi-Fi network to read Wemos history.\n");
+    return;
+  }
+  if (!diagnosticHistoryMounted) {
+    server.send(503, "text/plain", "Wemos diagnostic storage is unavailable.\n");
+    return;
+  }
+  File previous = LittleFS.open(DIAGNOSTIC_HISTORY_PREVIOUS, "r");
+  File current = LittleFS.open(DIAGNOSTIC_HISTORY_FILE, "r");
+  const char header[] = "boot_id\tuptime_ms\tevent\tvalue\n";
+  server.setContentLength(sizeof(header) - 1 + previous.size() + current.size());
+  server.send(200, "text/plain; charset=utf-8", header);
+  if (previous && previous.size()) server.sendContent(previous, previous.size());
+  if (current && current.size()) server.sendContent(current, current.size());
 }
 
 void setupDiagnostics() {
@@ -447,7 +551,7 @@ void resetSegmentDefaults() {
     segments[i].r = 255;
     segments[i].g = 120;
     segments[i].b = 0;
-    segments[i].brightness = 128;
+    segments[i].brightness = 13;
     segments[i].speed = 50;
   }
   segmentsDirty = true;
@@ -984,7 +1088,7 @@ void handleStatus() {
   status += ",\"firmware_version\":\"";
   status += FIRMWARE_VERSION;
   status += "\"";
-  status += ",\"diagnostics_version\":1";
+  status += ",\"diagnostics_version\":1,\"stream_codec\":\"lx1\"";
   status += ",\"sleep_mode\":";
   status += isSleepMode ? "true" : "false";
   status += ",\"wifi_connected\":";
@@ -1118,6 +1222,7 @@ void handleSegmentsPost() {
 
 void handleRestart() {
   addDiagnostic(DIAG_RESTART_REQUESTED, 1);
+  flushDiagnosticHistory(true);
   server.send(200, "text/plain", "OK: Yeniden baslatiliyor...");
   delay(500);
   ESP.restart();
@@ -1139,6 +1244,7 @@ void handleToggleSleep() {
 
 void handleResetWifi() {
   addDiagnostic(DIAG_RESTART_REQUESTED, 2);
+  flushDiagnosticHistory(true);
   server.send(200, "text/plain", "OK: Wi-Fi ve LED ayarlari siliniyor ve reset atiliyor...");
   delay(500);
 
@@ -1272,7 +1378,10 @@ void setup() {
   bootResetReason.replace("\\", "/");
   bootResetReason.replace("\"", "'");
   setupDiagnostics();
+  mountDiagnosticHistory();
+  flushDiagnosticHistory(true);
   server.on("/diagnostics", HTTP_GET, handleDiagnostics);
+  server.on("/diagnostics/history", HTTP_GET, handleDiagnosticHistory);
 
   Serial.println();
   Serial.println("=== LuxEdge Wemos v" FIRMWARE_VERSION " Başlatılıyor ===");
@@ -1311,6 +1420,7 @@ void setup() {
 }
 
 void loop() {
+  flushDiagnosticHistory();
   reportUdpErrors();
   if (isHotspotMode) {
     // DNS isteklerini işle (Captive Portal için kritik)
@@ -1407,7 +1517,7 @@ void loop() {
         packetBuffer[read] = 0;
 
         // 1. Discovery Kontrolü
-        if (strstr(packetBuffer, "AMBLIGHT_DISCOVERY") != NULL) {
+        if (read == 18 && memcmp(packetBuffer, "AMBLIGHT_DISCOVERY", 18) == 0) {
           IPAddress remoteIP = Udp.remoteIP();
           int remotePort = Udp.remotePort();
 
@@ -1419,13 +1529,23 @@ void loop() {
           Serial.println(remotePort);
         }
         // 2. PING Kontrolü - Öncelikli işleme
-        else if (strcmp(packetBuffer, "PING") == 0) {
+        else if (read == 4 && memcmp(packetBuffer, "PING", 4) == 0) {
           replyUdp(false, WiFi.localIP());
           Serial.println("PING yanıtlandı");
         }
         // 3. LED Verisi - Yalnız STREAM modundaki seritlere sirayla dagitilir
-        else if (!isSleepMode && read == packetSize && read >= 3 && read % 3 == 0) {
+        else if (!isSleepMode && read == packetSize && read >= 3) {
+          const uint8_t* pixels = reinterpret_cast<const uint8_t*>(packetBuffer);
           int receivedLedCount = read / 3;
+          if (read % 3 != 0) {
+            static uint8_t decoded[3 * MAX_LED_COUNT];
+            receivedLedCount = decodeLX1(pixels, read, decoded, MAX_LED_COUNT);
+            if (!receivedLedCount) {
+              ++invalidUdpCount;
+              continue;
+            }
+            pixels = decoded;
+          }
           uint16_t streamTotal = streamLedCount();
           if (receivedLedCount > streamTotal) receivedLedCount = streamTotal;
           int inputOffset = 0;
@@ -1438,15 +1558,21 @@ void loop() {
               ledsForStrip = receivedLedCount - inputOffset;
             }
 
-            for (uint16_t led = 0; led < ledsForStrip; led++) {
-              int byteOffset = (inputOffset + led) * 3;
-              uint8_t r = packetBuffer[byteOffset + 0];
-              uint8_t g = packetBuffer[byteOffset + 1];
-              uint8_t b = packetBuffer[byteOffset + 2];
-              strip->setPixelColor(led, strip->Color(r, g, b));
-            }
+            // Compare the actual GRB buffer so idle animations and mode changes
+            // are also overwritten by the next frame, even after a long pause.
+            const uint8_t* rgb = pixels + inputOffset * 3;
             inputOffset += ledsForStrip;
-            strip->show();
+            uint8_t* grb = strip->getPixels();
+            if (!grb || strip->numPixels() < ledsForStrip) continue;
+            bool changed = false;
+            for (uint16_t led = 0; led < ledsForStrip; ++led, rgb += 3, grb += 3) {
+              if (grb[0] == rgb[1] && grb[1] == rgb[0] && grb[2] == rgb[2]) continue;
+              grb[0] = rgb[1];
+              grb[1] = rgb[0];
+              grb[2] = rgb[2];
+              changed = true;
+            }
+            if (changed) strip->show();
           }
           if (inputOffset == 0) continue;
           const unsigned long appliedAt = millis();
@@ -1497,6 +1623,7 @@ void loop() {
       if (action == StreamRecovery::Restart) {
         Serial.println("LED verisi 60 saniyedir yok. Wemos bir kez yeniden baslatiliyor...");
         addDiagnostic(DIAG_STREAM_RESTART, dataAge);
+        flushDiagnosticHistory(true);
         uint32_t recoveryMarker = STREAM_RECOVERY_MAGIC;
         ESP.rtcUserMemoryWrite(STREAM_RECOVERY_RTC_WORD, &recoveryMarker, sizeof(recoveryMarker));
         delay(100);

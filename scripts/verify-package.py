@@ -4,7 +4,7 @@ import marshal
 import types
 from pathlib import Path
 
-from PyInstaller.archive.readers import CArchiveReader
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,23 +19,24 @@ def same_code(a, b):
 
 
 def verify():
-    binary = ROOT / 'dist/backend/lush_backend.exe'
-    paths = [binary, ROOT / 'dist/win-unpacked/resources/lush_backend.exe']
-    hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths]
-    assert len(set(hashes)) == 1, 'Backend binaries differ'
-    archive = CArchiveReader(str(binary))
-    modules = archive.open_embedded_archive('PYZ.pyz')
-    embedded = (
-        'frame_processing', 'monitor_catalog', 'connectivity', 'device_overview',
-        'diagnostic_logs', 'stream_diagnostics', 'wemos_diagnostics',
-        'windows_wfp', 'windows_audit_session', 'windows_audit_helper',
-    )
-    code_by_name = {'ambilight_pc': marshal.loads(archive.extract('ambilight_pc'))}
-    code_by_name.update({name: modules.extract(name) for name in embedded})
-    for name, code in code_by_name.items():
+    built = ROOT / 'dist/embedded-backend'
+    resources = ROOT / 'dist/win-unpacked/resources'
+    packaged = resources / 'backend'
+    assert not (resources / 'lush_backend.exe').exists()
+    assert not list(packaged.rglob('*.exe')), 'Unexpected standalone executable'
+    assert (packaged / f'python{sys.version_info.major}{sys.version_info.minor}.dll').is_file()
+    assert (packaged / 'koffi.node').is_file()
+    assert (packaged / 'backend_host.js').read_bytes() == (ROOT / 'backend_host.js').read_bytes()
+    for file in built.rglob('*'):
+        if file.is_file():
+            target = packaged / file.relative_to(built)
+            assert hashlib.sha256(file.read_bytes()).digest() == hashlib.sha256(target.read_bytes()).digest(), target
+    for file in packaged.glob('*.pyc'):
+        name = file.stem
+        code = marshal.loads(file.read_bytes()[16:])
         source = (ROOT / f'{name}.py').read_text(encoding='utf-8')
         assert same_code(code, compile(source, f'{name}.py', 'exec')), f'Stale code: {name}'
-    print('Backend bytecode matches current source; SHA256:', hashes[0])
+    print('Embedded Python runtime and backend match current build.')
 
 
 if __name__ == '__main__':

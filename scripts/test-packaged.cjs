@@ -11,8 +11,10 @@ const executable = path.join(root, 'dist/win-unpacked/LuxEdge.exe');
 const profile = fs.mkdtempSync(path.join(root, 'build/packaged-smoke-'));
 const configDir = path.join(profile, 'LuxEdge');
 fs.mkdirSync(configDir);
-const config = JSON.parse(fs.readFileSync(path.join(root, 'ambilight_config.json'), 'utf8'));
-Object.assign(config, { wemos_ip: '127.0.0.1', wemos_port: 17777, led_monitor_index: 1 });
+const config = {
+    wemos_ip: '127.0.0.1', wemos_port: 17777, led_monitor_index: 1,
+    top_leds: 34, bottom_leds: 0, left_leds: 20, right_leds: 20,
+};
 fs.writeFileSync(path.join(configDir, 'ambilight_config.json'), JSON.stringify(config));
 const env = { ...process.env, APPDATA: profile, LUXEDGE_BACKEND_PORT: '18888' };
 const userDataArg = `--user-data-dir=${path.join(profile, 'electron')}`;
@@ -77,12 +79,12 @@ async function waitState(page, state) {
     console.log('PASS: automatic second launch stays hidden; manual shortcut opens panel');
     const disconnected = await waitState(page, 'disconnected');
     console.log('Disconnected snapshot:', JSON.stringify(disconnected));
-    assert.ok(disconnected.actual_fps > 0, 'Capture should run despite missing device');
+    assert.equal(disconnected.connectivity.ip, config.wemos_ip);
     await page.evaluate(() => fetchStatusData());
     await page.waitForFunction(() => document.getElementById('conn-status').textContent === 'Bağlantı yok');
     assert.equal(await page.locator('#status-dot').evaluate(el => getComputedStyle(el).backgroundColor),
         await page.locator('#conn-status').evaluate(el => getComputedStyle(el).color));
-    console.log('PASS: positive FPS does not mask missing Wemos; red label and dot agree');
+    console.log('PASS: missing Wemos is reported; red label and dot agree');
     peer = dgram.createSocket('udp4');
     peer.on('message', (message, remote) => {
         if (message.equals(Buffer.from('PING'))) peer.send('PONG', remote.port, remote.address);

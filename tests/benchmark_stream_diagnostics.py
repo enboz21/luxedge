@@ -48,13 +48,13 @@ def measure(source, profile, frames, target_fps):
         if address != ('192.0.2.1', 7777) or len(payload) != 222:
             raise AssertionError((address, len(payload)))
         sent += 1
-        if sent == frames:
-            backend.running = False
         return len(payload)
 
     def observe_frame(start, finished, interval):
         frame_times.append((finished - start) * 1000)
         completions.append(finished)
+        if len(frame_times) == frames:
+            backend.running = False
         return frame_delay(start, finished, interval)
 
     udp = SimpleNamespace(sendto=send, close=lambda: None)
@@ -89,6 +89,7 @@ def measure(source, profile, frames, target_fps):
         'fps': round((frames - 1) / (completions[-1] - completions[0]), 2),
         'p95_frame_ms': round(sorted(frame_times)[math.ceil(0.95 * frames) - 1], 3),
         'log_rows': len(rows),
+        'packets_sent': sent,
         'udp_samples': samples,
         'numpy': np.__version__,
     }
@@ -122,7 +123,7 @@ def benchmark(revision, pairs, frames, target_fps):
         medians = {name: {metric: statistics.median(row[metric] for row in rows)
                           for metric in ('fps', 'p95_frame_ms')} for name, rows in results.items()}
         print(json.dumps({'revision': revision, 'pairs': pairs, 'frames_per_run': frames, 'target_fps': target_fps,
-                          'windows': platform.platform(), 'python': platform.python_version(),
+                          'platform': platform.platform(), 'python': platform.python_version(),
                           'runs': results, 'medians': medians}, indent=2))
 
 

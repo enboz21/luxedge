@@ -52,3 +52,23 @@ desktop.ini
 *.tmp
 *.bak
 *_backup.*
+
+# LuxEdge kullanıcı ayarları, günlükler ve dışa aktarımlar
+/ambilight_config.json
+/wayland-monitors.json
+/wayland-restore.json
+/luxedge.jsonl*
+/luxedge-electron.jsonl*
+/luxedge-canli-log.txt
+/luxedge-log-gecmis.txt
+/luxedge-canli-gunluk*.txt
+/luxedge-olay-baglami*.txt
+
+# Yerel derleme çıktıları
+/lush_backend.exe
+/*.AppImage
+/*.pkg.tar.zst
+/*.bin
+/LuxEdge Setup *.exe
+.pio/
+.pytest_cache/

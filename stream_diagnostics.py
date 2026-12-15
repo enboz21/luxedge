@@ -136,7 +136,7 @@ class StreamDiagnostics:
                        if now > state.started and (not final or state.attempted or state.accepted or state.errors)]
         for target, sample in reports:
             sample['partial_window'] = final
-            message = ('PC UDP %s:%s: %.2f/%.2f FPS, en uzun boşluk %.1f ms, %s deneme, '
+            message = ('PC UDP %s:%s: %.2f paket/sn, hedef %.2f FPS, en uzun boşluk %.1f ms, %s deneme, '
                        '%s kabul (%s bayt), %s hata, son yerel gönderim: %s')
             values = (target[1], target[2], sample['measured_fps'], sample['target_fps'], sample['longest_gap_ms'],
                       sample['attempted_packets'], sample['accepted_packets'], sample['accepted_bytes'],

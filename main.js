@@ -3,8 +3,8 @@
 // Akıllı Ekran Kenar Aydınlatma Kontrol Sistemi
 // ============================================================
 
-const { app, BrowserWindow, dialog, ipcMain, Tray, Menu, nativeImage } = require('electron');
-const { execFile, spawn } = require('child_process');
+const { app, utilityProcess, BrowserWindow, dialog, ipcMain, Tray, Menu, nativeImage } = require('electron');
+const { execFile } = require('child_process');
 const http = require('http');
 const net = require('net');
 const path = require('path');
@@ -218,7 +218,7 @@ function setLinuxAutostart(enabled) {
         fs.rmSync(file, { force: true });
         return;
     }
-    const launcher = path.resolve(__dirname, '..', 'luxedge');
+    const launcher = process.env.APPIMAGE || path.resolve(__dirname, '..', 'luxedge');
     const argv = fs.existsSync(launcher) ? [launcher]
         : [app.getPath('exe'), '--ozone-platform=wayland', '--class=com.luxedge.app', __dirname];
     const command = [...argv, START_IN_TRAY].map(arg => {
@@ -338,50 +338,33 @@ function startPython() {
         logElectron('INFO', 'BACKEND_STARTING', 'Arka plan hizmeti başlatılıyor.',
             'LuxEdge, PC hizmetini başlatmayı deniyor.');
 
-        let executable, args, cwd;
-
-        if (IS_LINUX) {
-            cwd = __dirname;
-            executable = '/usr/bin/python3';
-            const compiled = path.join(__dirname, 'ambilight_pc.pyc');
-            args = [fs.existsSync(compiled) ? compiled : path.join(__dirname, 'ambilight_pc.py'), '--no-tray'];
-        } else if (app.isPackaged) {
-            // Paketlenmiş mod
-            executable = path.join(process.resourcesPath, 'lush_backend.exe');
-            args = ['--no-tray'];
-            cwd = process.resourcesPath;
-            if (!fs.existsSync(executable)) {
-                console.error('[LuxEdge] Windows backend bulunamadı. Kurulumu onarın.');
-                logElectron('ERROR', 'BACKEND_FILE_MISSING', 'Arka plan hizmetinin dosyası bulunamadı.',
-                    'LuxEdge kurulum dizininde hizmeti başlatmak için gereken dosya yok.', 'lush_backend.exe');
-                resolve(false);
-                return;
-            }
-        } else {
-            const venv = path.join(__dirname, '.venv', 'Scripts', 'python.exe');
-            executable = fs.existsSync(venv) ? venv : 'python';
-            args = ['ambilight_pc.py', '--no-tray'];
-            cwd = __dirname;
-        }
-
-        console.log(`[LuxEdge] Çalıştırılıyor: ${executable} ${args.join(' ')}`);
-        console.log(`[LuxEdge] Çalışma dizini: ${cwd}`);
-
-        pythonProcess = spawn(executable, args, {
-            cwd: cwd,
-            env: {
-                ...process.env, PYTHONUNBUFFERED: "1", LUXEDGE_BACKEND_PORT: String(PYTHON_PORT),
-                LUXEDGE_WINDOWS_DIAGNOSTICS_TOKEN: WINDOWS_DIAGNOSTICS_TOKEN,
-                LUXEDGE_LIVE_LOG_TOKEN: LIVE_LOG_TOKEN,
-                ...(IS_LINUX ? { LUXEDGE_CAPTURE_TOKEN: CAPTURE_TOKEN } : {}),
-            },
-            windowsHide: true,
-            detached: false
-        });
-
+        const cwd = !IS_LINUX && app.isPackaged
+            ? path.join(process.resourcesPath, 'backend') : __dirname;
+        const env = {
+            ...process.env, PYTHONUNBUFFERED: '1', PYTHONNOUSERSITE: '1', PYTHONUTF8: '1',
+            PYTHONDONTWRITEBYTECODE: '1', LUXEDGE_EMBEDDED: '1',
+            LUXEDGE_BACKEND_PORT: String(PYTHON_PORT),
+            LUXEDGE_WINDOWS_DIAGNOSTICS_TOKEN: WINDOWS_DIAGNOSTICS_TOKEN,
+            LUXEDGE_LIVE_LOG_TOKEN: LIVE_LOG_TOKEN,
+            ...(IS_LINUX ? { LUXEDGE_CAPTURE_TOKEN: CAPTURE_TOKEN } : {}),
+        };
+        delete env.PYTHONPATH;
+        delete env.PYTHONHOME;
         backendOutput.length = 0;
         backendExit = null;
-        rememberBackendOutput(`Komut: ${executable} ${args.join(' ')} (port ${PYTHON_PORT})`);
+        rememberBackendOutput(`LuxEdge Backend (port ${PYTHON_PORT})`);
+        try {
+            pythonProcess = utilityProcess.fork(path.join(cwd, 'backend_host.js'), [], {
+                cwd, env, stdio: 'pipe', serviceName: 'LuxEdge Backend',
+            });
+        } catch (error) {
+            backendExit = -1;
+            rememberBackendOutput(error.message);
+            logElectron('ERROR', 'BACKEND_SPAWN_FAILED', 'Arka plan hizmeti başlatılamadı.',
+                'Electron hizmet sürecini başlatamadı.', error.message);
+            resolve(false);
+            return;
+        }
 
         pythonProcess.stdout.on('data', (data) => {
             const msg = data.toString().trim();
@@ -395,10 +378,16 @@ function startPython() {
 
         const startedProcess = pythonProcess;
         let spawnFailed = false;
-        pythonProcess.on('close', (code) => {
+        pythonProcess.on('exit', (code) => {
             const wasActive = pythonProcess === startedProcess;
             if (wasActive) pythonProcess = null;
+            resolve(false);
+            if (!wasActive) return;
             backendExit = code;
+            if (code === 75 && !app.isQuitting) {
+                requestQuit(true);
+                return;
+            }
             console.log(`[LuxEdge] Python kapandı (kod: ${code})`);
             if (!app.isQuitting && !spawnFailed && wasActive) {
                 logElectron('ERROR', 'BACKEND_EXITED', 'Arka plan hizmeti durdu.',
@@ -423,6 +412,10 @@ function startPython() {
             attempts++;
             pythonGet('/api/status', 2000)
                 .then(status => {
+                    if (app.isQuitting || pythonProcess !== startedProcess) { resolve(false); return; }
+                    if (!startedProcess.pid || status?.backend_pid !== startedProcess.pid) {
+                        throw new Error('Yanıt farklı bir hizmet sürecinden geldi.');
+                    }
                     console.log(`[LuxEdge] Python hazır! (${attempts} deneme, port ${PYTHON_PORT})`);
                     logElectron('INFO', 'BACKEND_READY', 'Arka plan hizmeti hazır.',
                         'PC hizmeti çalışma durumu sorgusuna yanıt verdi.');
@@ -452,36 +445,18 @@ function startPython() {
 function killPython() {
     const child = pythonProcess;
     pythonProcess = null;
-    if (!child || !child.pid || child.exitCode !== null) return Promise.resolve();
+    if (!child) return Promise.resolve();
     return new Promise(resolve => {
-        let finished = false;
-        let killer;
-        let timer;
-        const finish = () => {
-            if (finished) return;
-            finished = true;
+        const timer = setTimeout(() => {
+            console.error('[LuxEdge] Backend kapatma zaman aşımı');
+            child.kill();
+            resolve();
+        }, 5000);
+        child.once('exit', () => {
             clearTimeout(timer);
             resolve();
-        };
-        if (IS_LINUX) {
-            timer = setTimeout(() => {
-                child.kill('SIGKILL');
-                finish();
-            }, 5000);
-            child.once('exit', finish);
-            child.kill('SIGTERM');
-            return;
-        }
-        timer = setTimeout(() => {
-            if (killer) killer.kill();
-            console.error('[LuxEdge] Backend kapatma zaman aşımı');
-            finish();
-        }, 5000);
-        try {
-            killer = spawn('taskkill', ['/pid', String(child.pid), '/f', '/t'], { windowsHide: true, stdio: 'ignore' });
-            killer.once('close', finish);
-            killer.once('error', finish);
-        } catch (error) { finish(); }
+        });
+        child.postMessage('shutdown');
     });
 }
 
@@ -495,7 +470,11 @@ function requestQuit(relaunch = false) {
     const closeBackend = windowsDiagnosticsCleanupNeeded ? stopWindowsDiagnosticsOnExit().then(stopBackend) : stopBackend();
     shutdownPromise = closeBackend.then(() => {
         if (tray) { tray.destroy(); tray = null; }
-        if (relaunch) app.relaunch();
+        if (relaunch) {
+            if (process.platform === 'linux' && process.env.APPIMAGE) {
+                app.relaunch({ execPath: process.env.APPIMAGE, args: [] });
+            } else app.relaunch();
+        }
         app.exit(0);
     });
     return shutdownPromise;
@@ -598,6 +577,7 @@ function createTray() {
     tray.setToolTip('LuxEdge - Çalışıyor');
     tray.setContextMenu(contextMenu);
     tray.on('double-click', showControlPanel);
+    if (IS_LINUX) tray.on('click', showControlPanel);
 }
 
 function hslToRgb(h, s, l) {
@@ -639,7 +619,7 @@ function startLinuxCapture(reselect = false) {
 }
 
 function readLiveLogJournal(since, through, after) {
-    if (!pythonProcess || pythonProcess.exitCode !== null) return Promise.resolve(null);
+    if (!pythonProcess) return Promise.resolve(null);
     const query = new URLSearchParams({ since, through, after });
     return pythonRequest(`/api/live-log-rows?${query}`, 'GET', null, 1000,
         { 'X-LuxEdge-Live-Log-Token': LIVE_LOG_TOKEN });
@@ -700,7 +680,7 @@ async function saveIncidentLog(event, options) {
 }
 
 async function windowsDiagnosticsRequest(action, timeout = 5000) {
-    if (!pythonProcess || pythonProcess.exitCode !== null) {
+    if (!pythonProcess) {
         return { state: 'unavailable', reason: 'backend_unavailable' };
     }
     const headers = { 'X-LuxEdge-Windows-Diagnostics-Token': WINDOWS_DIAGNOSTICS_TOKEN };
@@ -802,13 +782,14 @@ function registerIpcHandlers() {
         ipcMain.handle('get-linux-paths', event => trustedControlPanelFrame(event) ? {
             settings: path.join(logDirectory(), 'ambilight_config.json'), logs: logDirectory(),
         } : null);
-        ipcMain.handle('test-linux-network', async event => {
+        ipcMain.handle('test-linux-network', async (event, deviceId) => {
             if (!trustedControlPanelFrame(event)) return null;
-            const status = await pythonGet('/api/status', 3000);
-            if (!net.isIPv4(status.wemos_ip)) return { message: 'Ana Wemos için bir IPv4 adresi seç.' };
-            const target = status.wemos_ip;
+            const { devices } = await pythonGet('/api/devices', 3000);
+            const device = devices.find(item => item.id === deviceId);
+            if (!device || !net.isIPv4(device.ip)) return { message: 'Wemos sayfasından bir cihaz seçin.' };
+            const target = device.ip;
             const [connection, route] = await Promise.all([
-                pythonGet('/api/test-wemos-connection', 7000),
+                pythonGet(`/api/test-wemos-connection?ip=${target}&port=${Number(device.port)}`, 7000),
                 new Promise(resolve => {
                     execFile('ip', ['-j', '-4', 'route', 'get', target], { timeout: 1500 }, (error, stdout) => {
                         if (error) return resolve(null);
@@ -1015,6 +996,7 @@ app.on('second-instance', (event, argv = []) => {
     if (!argv.includes(START_IN_TRAY)) showControlPanel();
 });
 app.whenReady().then(async () => {
+    if (!IS_LINUX) app.setAppUserModelId('com.luxedge.app');
     console.log('[LuxEdge] Başlatılıyor...');
 
     // Otomatik başlatma durumunu logla
@@ -1029,7 +1011,7 @@ app.whenReady().then(async () => {
     }
     await startPython();
     if (app.isQuitting) return;
-    if (!IS_LINUX) createTray();
+    createTray();
     createWindow();
 
     app.on('activate', () => {

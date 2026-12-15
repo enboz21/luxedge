@@ -42,7 +42,7 @@ contextBridge.exposeInMainWorld('luxedge', {
     // Uygulama
     runsInBackground: process.platform === 'linux',
     getLinuxPaths: () => ipcRenderer.invoke('get-linux-paths'),
-    testLinuxNetwork: () => ipcRenderer.invoke('test-linux-network'),
+    testLinuxNetwork: id => ipcRenderer.invoke('test-linux-network', id),
     exitApp: () => ipcRenderer.invoke('exit-app'),
     restartApp: () => ipcRenderer.invoke('restart-app'),
 

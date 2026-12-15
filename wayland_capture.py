@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import gi
 from gi.repository import Gio, GLib
@@ -33,6 +33,8 @@ class Screenshot:
     width: int
     height: int
     raw: bytes
+    # PipeWire returns this same immutable sample until a new one arrives.
+    edge_packets: dict = field(default_factory=dict, compare=False, repr=False, init=False)
 
 
 def screenshot_from_sample(sample):

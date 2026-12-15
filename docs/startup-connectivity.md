@@ -7,6 +7,8 @@ launches do not show it. If creating the tray fails, the window remains accessib
 
 ## Connection contract
 
+The connection tracker follows a single enabled device. With several devices, use the individual cards in the overview.
+
 `GET /api/status` retains `connection` and adds `connectivity`:
 
 ```json
@@ -32,7 +34,7 @@ The manual test probes both protocols and uses the same state tracker. Its
 | `http_only` | Yellow, HTTP reachable / UDP unverified |
 | `checking` | Blue, awaiting a conclusive result |
 | `disconnected` | Red, three consecutive failed probes |
-| `unconfigured` | Gray, no IP |
+| `unconfigured` | No single target selected |
 | `stopped` | Gray, worker stopped |
 | `backend_unavailable` | Red, Electron cannot reach the backend |
 
@@ -54,8 +56,7 @@ python scripts/verify-package.py
 
 `scripts/test-packaged.cjs` additionally exercises the built Windows application
 using Playwright Electron, a temporary profile, and a local UDP PONG peer. It
-checks hidden startup, automatic/manual secondary launches, positive FPS without
-a device, reconnect, manual testing, and disconnect. It writes screenshots and a
+checks hidden startup, automatic/manual secondary launches, disconnected status before a peer responds, reconnect, manual testing, and disconnect. It writes screenshots and a
 result file under `build/packaged-smoke-*`.
 
 Set `PLAYWRIGHT_MODULE_PATH` if Playwright comes from an external runtime. The
@@ -69,19 +70,3 @@ loading and final-color capture.
 
 Windows sign-out/reboot and default GPU startup are separate manual checks.
 Physical LED reception is separate from UDP/HTTP reachability.
-
-### Verified on 2026-10-10
-
-- 23 Node tests and 42 Python tests passed.
-- The packaged smoke test passed; screenshots and `result.json` are in
-  `build/packaged-smoke-HmwBDJ`. Both green and red presentations were inspected.
-- With no UDP peer, capture still ran at about 59 FPS while the connection was red.
-  Adding a PONG peer made it green; removing it returned it to red after three
-  failed probes. Manual testing retained the correct main indicator.
-- Source/bytecode and backend hashes matched both the unpacked package and the
-  files extracted from the NSIS installer.
-- Previous verification used `dist/LuxEdge Setup 1.6.4.exe`. After this version
-  bump, verify the new artifact as `dist/LuxEdge Setup 1.6.4.2.exe`.
-- Physical device `33.33.33.19:7777` returned PONG and HTTP `/status` reported
-  firmware 1.6.4 / 74 LEDs. The repository config's `33.33.33.21` timed out.
-  User configuration was not changed by the test. Real Windows login was not tested.

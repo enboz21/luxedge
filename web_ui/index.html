@@ -58,7 +58,7 @@
                 </button>
             </nav>
             <div class="sidebar-footer">
-                <div class="sidebar-version" id="app-version">Sürüm 1.8.0</div>
+                <div class="sidebar-version" id="app-version">Sürüm 1.8.1</div>
             </div>
         </aside>
 
@@ -142,7 +142,13 @@
 
             <!-- AMBILIGHT -->
             <section class="page" data-page="ambilight">
-                <div class="grid-2">
+                <div class="toolbar">
+                    <label for="ambilight-target">Wemos</label>
+                    <select class="input" id="ambilight-target" style="max-width:320px"></select>
+                    <button class="btn btn-ghost" data-goto="devices">Cihazları yönet</button>
+                </div>
+                <div class="list-empty" id="ambilight-empty">Cihazlar sayfasından bir Ambilight cihazı ekleyin.</div>
+                <div class="grid-2 hidden" id="ambilight-settings">
                     <div class="card">
                         <div class="card-head"><h2>Ekran ve LED düzeni</h2><span class="muted"><span id="amb-total-leds">0</span> LED</span></div>
                         <div class="field">
@@ -178,12 +184,12 @@
                         <div class="card">
                             <div class="card-head"><h2>Parlaklık ve kare hızı</h2></div>
                             <div class="field">
-                                <div class="label-row"><label for="fullscreen_max_brightness">Tam ekranda en yüksek parlaklık</label><span class="muted"><span id="fullscreen_max_brightness_val">255</span> · <span id="estimated_amper_val">0.0 A</span></span></div>
-                                <input type="range" id="fullscreen_max_brightness" min="30" max="255" value="255">
-                                <p id="ambilight-brightness-help" class="hint">Oyun veya video tam ekrandayken uygulanır. Akım tahmini tüm LED'lerin beyaz yanması içindir.</p>
+                                <div class="label-row"><label for="fullscreen_max_brightness">Ambilight parlaklığı</label><span class="muted"><span id="fullscreen_max_brightness_val">255</span> · <span id="estimated_amper_val">0.0 A</span></span></div>
+                                <input type="range" id="fullscreen_max_brightness" min="0" max="255" value="255">
+                                <p id="ambilight-brightness-help" class="hint">Seçili Wemos için geçerlidir. Akım tahmini tüm LED'lerin beyaz yanması içindir.</p>
                             </div>
                             <div class="field">
-                                <div class="label-row"><label for="target_fps">Hedef kare hızı</label><span class="muted" id="target_fps_val">60 FPS</span></div>
+                                <div class="label-row"><label for="target_fps">Hedef kare hızı (tüm cihazlar)</label><span class="muted" id="target_fps_val">60 FPS</span></div>
                                 <input type="range" id="target_fps" min="10" max="60" step="5" value="60">
                                 <p class="hint">Düşük değer Wi-Fi yükünü azaltır. Anında uygulanır.</p>
                             </div>
@@ -207,8 +213,8 @@
                                     <input type="color" id="idle_color" class="color" value="#ff0000">
                                 </div>
                                 <div class="field">
-                                    <div class="label-row"><label for="idle_brightness">Parlaklık</label><span class="muted" id="idle_brightness_val">50%</span></div>
-                                    <input type="range" id="idle_brightness" min="0" max="100" value="50">
+                                    <div class="label-row"><label for="idle_brightness">Parlaklık</label><span class="muted" id="idle_brightness_val">5%</span></div>
+                                    <input type="range" id="idle_brightness" min="0" max="100" value="5">
                                 </div>
                             </div>
                         </div>
@@ -219,11 +225,6 @@
             <!-- CİHAZLAR -->
             <section class="page" data-page="devices">
                 <div class="toolbar">
-                    <label class="switch-row inline">
-                        <span class="switch"><input type="checkbox" id="multi-device-toggle"><span class="switch-track"></span></span>
-                        <span>Çoklu cihaz modu</span>
-                    </label>
-                    <span class="muted" id="multi-device-mode">Kapalı</span>
                     <div class="spacer"></div>
                     <button class="btn btn-ghost" onclick="scanDevices()">Ağda ara</button>
                     <button class="btn btn-ghost" onclick="validateDevices()">Doğrula</button>
@@ -235,7 +236,7 @@
                     <div class="card device-list-card">
                         <div class="card-head"><h2>Kayıtlı cihazlar</h2></div>
                         <div class="list" id="device-list"></div>
-                        <p class="hint">Ana Wemos'un IP ve kenar LED ayarları Ambilight sayfasından yönetilir. Çoklu mod kapalıyken yalnız Ana Wemos'a veri gönderilir.</p>
+                        <p class="hint">Etkin ve doğrulanmış cihazlar aynı anda çalışır.</p>
                     </div>
 
                     <div class="card device-editor">
@@ -303,7 +304,7 @@
 
                         <div class="actions">
                             <button class="btn btn-primary" id="save-device-button" onclick="saveDevice()">Kaydet</button>
-                            <button class="btn btn-ghost hidden" id="use-main-wemos" onclick="useMainWemos()">Ana Wemos olarak kullan</button>
+
                             <button class="btn btn-ghost" id="apply-device-button" onclick="applyDevice()">Wemos'a uygula</button>
                             <div class="spacer"></div>
                             <button class="btn btn-danger hidden" id="delete-device-button" onclick="deleteSelectedDevice()">Sil</button>
@@ -318,17 +319,18 @@
                 <div class="toolbar">
                     <label for="wemos-target" class="label-text" style="margin:0">Hedef cihaz</label>
                     <select id="wemos-target" class="input" style="max-width:320px">
-                        <option value="main">Ana Wemos</option>
+
                     </select>
-                    <span class="muted" id="wemos-target-hint">Bu sayfadaki tüm işlemler seçilen cihaza uygulanır.</span>
+                    <span class="muted" id="wemos-target-hint">İşlemler seçili cihaza uygulanır.</span>
                 </div>
-                <div class="grid-2">
+                <button class="btn btn-primary" data-goto="devices" id="wemos-empty">Cihaz ekle</button>
+                <div class="grid-2 hidden" id="wemos-settings">
                     <div class="stack">
                         <div class="card">
                             <div class="card-head">
                                 <h2>Bağlantı</h2>
                                 <div class="row">
-                                    <button class="btn btn-ghost btn-sm" onclick="forceScan()" title="Ağdaki Wemos'u arar ve Ana Wemos IP'si olarak kaydeder">Ana Wemos'u tara</button>
+
                                     <button class="btn btn-primary btn-sm" onclick="testWemosConnection()" title="UDP PING/PONG ve HTTP /status ile ayrı ayrı test eder">Test et</button>
                                 </div>
                             </div>
@@ -350,19 +352,11 @@
                             <div id="wemos-info" class="list-empty">Bilgi alınmadı.</div>
                         </div>
 
-                        <div class="card">
-                            <div class="card-head"><h2>Ana Wemos IP'sini elle gir</h2></div>
-                            <p class="hint">Otomatik tarama Ana Wemos'u bulamazsa IP adresini buraya yazın. Yazmayı bıraktıktan kısa süre sonra kaydedilir. Ek cihazların IP'si Cihazlar sayfasından düzenlenir.</p>
-                            <div class="row">
-                                <input type="text" id="manual-ip-input" class="input" placeholder="192.168.1.50">
-                                <button class="btn btn-primary" onclick="saveManualIp()">Kaydet</button>
-                            </div>
-                        </div>
                     </div>
 
                     <div class="stack">
                         <div class="card">
-                            <div class="card-head"><h2>Cihaz işlemleri</h2><span class="muted" id="wemos-action-target">Ana Wemos</span></div>
+                            <div class="card-head"><h2>Cihaz işlemleri</h2><span class="muted" id="wemos-action-target">Cihaz seçin</span></div>
                             <div class="action-list">
                                 <button class="action" onclick="restartWemos()">
                                     <span class="action-title">Yeniden başlat</span>
@@ -428,7 +422,7 @@
                     <details class="hidden" id="linux-diagnostics-panel">
                         <summary>Linux ağ tanılaması</summary>
                         <div class="row">
-                            <button type="button" class="btn btn-ghost btn-sm" id="linux-network-test">Ana Wemos bağlantısını test et</button>
+                            <button type="button" class="btn btn-ghost btn-sm" id="linux-network-test">Seçili Wemos bağlantısını test et</button>
                             <p class="hint" id="linux-network-result" role="status">UDP ve HTTP yanıtlarını ve kullanılan ağ yolunu kontrol eder.</p>
                         </div>
                     </details>
@@ -517,7 +511,7 @@
                     </div>
                     <div class="card">
                         <div class="card-head"><h2>Uygulama</h2></div>
-                        <div class="kv"><span class="kv-label">Arayüz sürümü</span><span class="kv-value">1.8.0</span></div>
+                        <div class="kv"><span class="kv-label">Arayüz sürümü</span><span class="kv-value">1.8.1</span></div>
                         <div class="kv"><span class="kv-label">Arka plan hizmeti</span><span class="kv-value" id="backend-version">-</span></div>
                         <div class="kv"><span class="kv-label">Ayar dosyası</span><span class="kv-value" id="settings-file-path">%APPDATA%\LuxEdge\ambilight_config.json</span></div>
                         <div class="kv"><span class="kv-label">Günlük klasörü</span><span class="kv-value" id="system-log-path">%APPDATA%\LuxEdge</span></div>

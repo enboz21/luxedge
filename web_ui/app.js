@@ -12,7 +12,7 @@ const fetchOverview = poller.add('overview', fetchOverviewData, 1500);
 
 // Firmware sınırı: wemos_code.ino içindeki MAX_LED_COUNT ile aynı olmalı
 const MAX_LED_COUNT = 170;
-const UI_VERSION = '1.8.0';
+const UI_VERSION = '1.8.1';
 
 const STRIP_MODES = ['stream', 'off', 'solid', 'breathe', 'rainbow', 'chase', 'twinkle'];
 const STRIP_MODE_LABELS = {
@@ -26,11 +26,11 @@ const STRIP_MODE_LABELS = {
 };
 const EDGE_LABELS = { top: 'Üst kenar', bottom: 'Alt kenar', left: 'Sol kenar', right: 'Sağ kenar' };
 const ROLE_LABELS = { ambilight: 'Ambilight', strips: 'Şerit bazlı' };
-const LEGACY_ID = 'legacy-primary';
+const ambilightTarget = document.getElementById('ambilight-target');
 
 const PAGES = {
     overview: ['Genel Bakış', 'Tüm cihazlar, canlı renkler ve animasyonlar'],
-    ambilight: ['Ambilight', 'Ana Wemos için ekran kenarı LED ayarları'],
+    ambilight: ['Ambilight', 'Seçili Wemos için ekran kenarı ve parlaklık ayarları'],
     devices: ['Cihazlar', 'Birden fazla Wemos ve şerit bazlı görevler'],
     wemos: ['Wemos', 'Bağlantı, cihaz işlemleri ve firmware'],
     logs: ['Günlük', 'PC, Wemos, Windows ve uygulama kayıtları'],
@@ -58,7 +58,6 @@ const els = {
     rightLeds: document.getElementById('right_leds'),
     edgeWidth: document.getElementById('edge_width'),
     edgeOffset: document.getElementById('edge_offset'),
-    manualIpInput: document.getElementById('manual-ip-input'),
     ledMonitorIndex: document.getElementById('led_monitor_index'),
 
     idleMode: document.getElementById('idle_mode'),
@@ -78,6 +77,10 @@ let currentPage = 'overview';
 
 function showPage(name) {
     if (!PAGES[name]) return;
+    if (currentPage === 'ambilight' && autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        saveConfig();
+    }
     currentPage = name;
     document.querySelectorAll('.nav-item').forEach(item => item.classList.toggle('active', item.dataset.page === name));
     document.querySelectorAll('.page').forEach(page => page.classList.toggle('active', page.dataset.page === name));
@@ -89,7 +92,13 @@ function showPage(name) {
         fetchWindowsDiagnostics();
     }
     if (name === 'overview') fetchOverview();
-    if (name === 'devices') fetchDevices();
+    if (name === 'devices') {
+        ambilightSave.then(async () => {
+            await fetchDevices();
+            const selected = deviceRecords.find(item => item.id === deviceFormValue('device-id'));
+            if (selected) setDeviceForm(selected);
+        });
+    }
     if (name === 'wemos') loadWemosInfo();
 }
 
@@ -135,46 +144,24 @@ let autoSaveTimer = null;
 let isEditingMode = false;
 let editModeTimer = null;
 let linuxAmbilight = false;
-let linuxBrightnessTimer = null;
-let linuxBrightnessEdit = 0;
-let linuxBrightnessSave = Promise.resolve();
+let ambilightSave = Promise.resolve();
+let useDefaultBrightness = true;
 
-function queueLinuxBrightness(value) {
-    const edit = ++linuxBrightnessEdit;
-    clearTimeout(linuxBrightnessTimer);
-    linuxBrightnessTimer = setTimeout(() => {
-        linuxBrightnessSave = linuxBrightnessSave.then(async () => {
-            try {
-                const result = await api.saveConfig({ linux_brightness: value });
-                if (!result.success) throw new Error(result.message);
-            } catch {
-                showToast('Ambilight parlaklığı kaydedilemedi', 'error');
-            } finally {
-                if (edit === linuxBrightnessEdit) {
-                    linuxBrightnessTimer = null;
-                    await fetchStatus();
-                }
-            }
-        });
-    }, 250);
+function defaultBrightness(count) {
+    return Math.min(255, Math.floor(4250 / Math.max(1, count)));
 }
 
-function handleInputEdit(isIpField = false) {
+function handleInputEdit() {
     isEditingMode = true;
     clearTimeout(editModeTimer);
-    // Durum sorgusu eski değeri geri yazmasın diye kısa süre kilitle
-    editModeTimer = setTimeout(() => { isEditingMode = false; }, 4000);
-
+    editModeTimer = setTimeout(() => { isEditingMode = false; }, 1500);
     clearTimeout(autoSaveTimer);
-    const delay = isIpField ? 1500 : 600;
-    autoSaveTimer = setTimeout(() => {
-        if (isIpField) saveManualIp(true);
-        else saveConfig(true);
-    }, delay);
+    const id = ambilightTarget.value;
+    autoSaveTimer = setTimeout(() => saveConfig(id), 350);
 }
 
 function updateEstimatedAmper() {
-    const totalLeds = parseInt(els.totalLeds.textContent) || 0;
+    const totalLeds = parseInt(els.ambTotalLeds.textContent) || 0;
     const brightness = els.fullscreenMaxBrightness ? parseInt(els.fullscreenMaxBrightness.value) : 255;
     // WS2812B beyazda tam parlaklıkta yaklaşık 60 mA çeker
     const amper = (totalLeds * 0.06 * (brightness / 255.0)).toFixed(1);
@@ -197,7 +184,7 @@ function bindAmbilightInputs() {
         els.fullscreenMaxBrightness.addEventListener('input', event => {
             els.fullscreenMaxBrightnessVal.textContent = event.target.value;
             updateEstimatedAmper();
-            if (linuxAmbilight) queueLinuxBrightness(Number(event.target.value));
+            useDefaultBrightness = false;
         });
     }
 
@@ -209,7 +196,7 @@ function bindAmbilightInputs() {
     configInputs.forEach(input => {
         if (!input) return;
         const edit = () => {
-            if (input !== els.fullscreenMaxBrightness || !linuxAmbilight) handleInputEdit(false);
+            handleInputEdit();
         };
         input.addEventListener('input', edit);
         input.addEventListener('change', edit);
@@ -217,10 +204,6 @@ function bindAmbilightInputs() {
     [els.topLeds, els.bottomLeds, els.leftLeds, els.rightLeds].forEach(input => {
         if (input) input.addEventListener('input', renderEdgePreviewFromInputs);
     });
-
-    if (els.manualIpInput) {
-        els.manualIpInput.addEventListener('input', () => handleInputEdit(true));
-    }
 
     if (els.idleUseWindowsColor && els.idleColor) {
         els.idleUseWindowsColor.addEventListener('change', event => {
@@ -265,7 +248,12 @@ function renderEdgePreviewFromInputs() {
         parseInt(els.topLeds.value) || 0, parseInt(els.bottomLeds.value) || 0,
         parseInt(els.leftLeds.value) || 0, parseInt(els.rightLeds.value) || 0);
     const total = ['topLeds', 'bottomLeds', 'leftLeds', 'rightLeds'].reduce((sum, key) => sum + (parseInt(els[key].value) || 0), 0);
-    if (els.ambTotalLeds) els.ambTotalLeds.textContent = total;
+    els.ambTotalLeds.textContent = total;
+    if (useDefaultBrightness) {
+        els.fullscreenMaxBrightness.value = defaultBrightness(total);
+        els.fullscreenMaxBrightnessVal.textContent = els.fullscreenMaxBrightness.value;
+    }
+    updateEstimatedAmper();
 }
 
 // --- Pencere düğmeleri ---
@@ -295,7 +283,7 @@ if (api?.runsInBackground) {
         networkButton.disabled = true;
         networkResult.textContent = 'Bağlantı kontrol ediliyor…';
         try {
-            const result = await api.testLinuxNetwork();
+            const result = await api.testLinuxNetwork(selectedWemosTarget().id);
             if (result.message) {
                 networkResult.textContent = result.message;
             } else {
@@ -430,7 +418,7 @@ function buildDeviceItem(device, { selectable }) {
     const [state, text] = validationChip(validation, device);
     setChip(chip, state, text);
     if (validation && validation.message) chip.title = validation.message;
-    if (!device.enabled && device.id !== LEGACY_ID) setChip(chip, 'neutral', 'Pasif');
+    if (!device.enabled) setChip(chip, 'neutral', 'Pasif');
     item.append(body, chip);
     if (selectable) item.addEventListener('click', () => setDeviceForm(device));
     return item;
@@ -439,13 +427,6 @@ function buildDeviceItem(device, { selectable }) {
 function renderDevices() {
     const container = document.getElementById('device-list');
     const overview = document.getElementById('ov-device-list');
-    const mode = document.getElementById('multi-device-mode');
-    const toggle = document.getElementById('multi-device-toggle');
-    const hint = document.getElementById('ov-multi-hint');
-    if (mode) mode.textContent = multiDeviceEnabled ? 'Açık: doğrulanmış etkin cihazlara veri gönderiliyor' : 'Kapalı: yalnız Ana Wemos kullanılıyor';
-    if (toggle) toggle.checked = multiDeviceEnabled;
-    if (hint) hint.textContent = multiDeviceEnabled ? 'Çoklu cihaz modu açık.' : 'Çoklu cihaz modu kapalı; ek cihazlar veri almıyor.';
-
     [container, overview].forEach(target => {
         if (!target) return;
         target.replaceChildren();
@@ -459,6 +440,7 @@ function renderDevices() {
         deviceRecords.forEach(device => target.appendChild(buildDeviceItem(device, { selectable: target === container })));
     });
     renderWemosTargets();
+    renderAmbilightTargets();
 }
 
 async function fetchDevices() {
@@ -475,7 +457,6 @@ async function fetchDevices() {
 }
 
 function setDeviceForm(device = null) {
-    const isLegacy = Boolean(device && device.id === LEGACY_ID);
     const leds = device?.leds || {};
     const role = device?.role || 'ambilight';
     document.getElementById('device-id').value = device?.id || '';
@@ -490,18 +471,10 @@ function setDeviceForm(device = null) {
     document.getElementById('device-left-leds').value = leds.left || 0;
     document.getElementById('device-right-leds').value = leds.right || 0;
     document.getElementById('device-form-title').textContent = device ? (device.name || 'Cihaz') : 'Yeni cihaz';
-    document.getElementById('delete-device-button').classList.toggle('hidden', !device || isLegacy);
-    updateMainWemosButton(device);
+    document.getElementById('delete-device-button').classList.toggle('hidden', !device);
     document.getElementById('apply-device-button').disabled = !device;
 
-    // Ana Wemos'un adres ve kenar ayarları Ambilight sayfasından yönetilir.
-    ['device-ip', 'device-port', 'device-monitor-index', 'device-top-leds', 'device-bottom-leds',
-        'device-left-leds', 'device-right-leds', 'device-enabled'].forEach(id => {
-            document.getElementById(id).disabled = isLegacy;
-        });
-    document.getElementById('device-editor-hint').textContent = isLegacy
-        ? 'Ana Wemos: IP, monitör ve kenar LED sayıları Ambilight sayfasından değiştirilir. Görev ve şerit ayarları burada düzenlenebilir.'
-        : (device ? '' : 'Cihazı kaydettikten sonra "Wemos\'tan şeritleri al" ile şerit sayısı ve pinleri çekebilirsiniz.');
+    document.getElementById('device-editor-hint').textContent = device ? '' : 'Ad ve IP adresini girip cihazı kaydedin.';
 
     editorStrips = (device?.strips || []).map(strip => ({ ...strip }));
     showEditorValidation(device);
@@ -612,7 +585,7 @@ function buildStripRow(strip, position) {
     const brightness = document.createElement('input');
     brightness.type = 'range';
     brightness.min = 0; brightness.max = 255;
-    brightness.value = strip.brightness ?? 128;
+    brightness.value = strip.brightness ?? 13;
     const brightnessLabel = `Parlaklık`;
     brightness.addEventListener('input', () => {
         editorStrips[position].brightness = Number(brightness.value);
@@ -723,7 +696,7 @@ function getDevicePayload() {
             pin: strip.pin || '',
             mode: strip.mode || 'stream',
             color: strip.color || '#ff7800',
-            brightness: Number(strip.brightness ?? 128),
+            brightness: Number(strip.brightness ?? 13),
             speed: Number(strip.speed ?? 50),
             monitor_index: Number(strip.monitor_index || 1),
             edge: strip.edge || 'top',
@@ -747,29 +720,6 @@ async function saveDevice(silent = false) {
     } catch (error) {
         showToast(error.message || 'Cihaz kaydedilemedi', 'error');
         return false;
-    }
-}
-
-function updateMainWemosButton(device) {
-    document.getElementById('use-main-wemos')?.classList.toggle('hidden',
-        !linuxAmbilight || !device?.enabled || device.role !== 'ambilight'
-        || device.id === LEGACY_ID || (device.ip === mainTarget.ip && device.port === mainTarget.port));
-}
-
-async function useMainWemos() {
-    const button = document.getElementById('use-main-wemos');
-    if (button.disabled) return;
-    button.disabled = true;
-    try {
-        const result = await api.saveConfig({ primary_device_id: deviceFormValue('device-id') });
-        if (!result.success) throw new Error(result.message || 'Ana Wemos seçilemedi');
-        await fetchStatus();
-        await fetchDevices();
-        showToast('Ana Wemos güncellendi', 'success');
-    } catch (error) {
-        showToast(error.message, 'error');
-    } finally {
-        button.disabled = false;
     }
 }
 
@@ -888,28 +838,6 @@ function deviceName(id) {
     return device ? device.name : id;
 }
 
-async function toggleMultiDeviceMode(target) {
-    const toggle = document.getElementById('multi-device-toggle');
-    if (target) {
-        const ok = await confirmDialog('Çoklu cihaz modu',
-            'Açıldığında yalnız doğrulanmış ve etkin cihazlara LED verisi gönderilir. Doğrulanamayan cihazlar atlanır. Devam edilsin mi?',
-            { confirmLabel: 'Aç' });
-        if (!ok) { toggle.checked = false; return; }
-    }
-    try {
-        const result = await api.setMultiDeviceMode(target);
-        if (!result.success) throw new Error(result.message || 'Çoklu mod değiştirilemedi');
-        multiDeviceEnabled = result.multi_device_enabled;
-        renderDevices();
-        showToast(multiDeviceEnabled ? 'Çoklu cihaz modu açıldı' : 'Tek cihaz moduna dönüldü', 'success');
-    } catch (error) {
-        toggle.checked = multiDeviceEnabled;
-        showToast(error.message || 'Çoklu mod değiştirilemedi', 'error');
-    }
-}
-
-document.getElementById('multi-device-toggle').addEventListener('change', event => toggleMultiDeviceMode(event.target.checked));
-
 function startNewDevice() {
     setDeviceForm();
     document.getElementById('device-name').focus();
@@ -917,7 +845,7 @@ function startNewDevice() {
 
 async function deleteSelectedDevice() {
     const id = deviceFormValue('device-id');
-    if (!id || id === LEGACY_ID) return;
+    if (!id) return;
     const ok = await confirmDialog('Cihazı sil', `"${deviceName(id)}" kaydı silinecek. Wemos'taki ayarlar değişmez.`, { confirmLabel: 'Sil', danger: true });
     if (!ok) return;
     try {
@@ -933,37 +861,29 @@ async function deleteSelectedDevice() {
 }
 
 // --- Wemos sayfası: hedef cihaz ---
-let mainTarget = { ip: '', port: 7777 };
 let connectionTarget = '';
 let connectionTestRequest = 0;
 
-function wemosTargets() {
-    const list = [{ id: 'main', name: 'Ana Wemos', ip: mainTarget.ip, port: mainTarget.port }];
-    deviceRecords.forEach(device => {
-        if (device.id === LEGACY_ID) return;
-        list.push({ id: device.id, name: device.name, ip: device.ip, port: device.port });
-    });
-    return list;
-}
-
 function selectedWemosTarget() {
-    const select = document.getElementById('wemos-target');
-    const chosen = select ? select.value : 'main';
-    return wemosTargets().find(target => target.id === chosen) || wemosTargets()[0];
+    const id = document.getElementById('wemos-target').value;
+    return deviceRecords.find(device => device.id === id) || { name: 'Cihaz seçin', ip: '' };
 }
 
 function renderWemosTargets() {
     const select = document.getElementById('wemos-target');
     if (!select) return;
-    const previous = select.value || 'main';
-    const targets = wemosTargets();
+    const previous = select.value;
+    const targets = deviceRecords;
+    select.disabled = !targets.length;
+    document.getElementById('wemos-settings').classList.toggle('hidden', !targets.length);
+    document.getElementById('wemos-empty').classList.toggle('hidden', !!targets.length);
     select.replaceChildren(...targets.map(target => {
         const option = document.createElement('option');
         option.value = target.id;
         option.textContent = target.ip ? `${target.name} (${target.ip})` : `${target.name} (IP yok)`;
         return option;
     }));
-    select.value = targets.some(target => target.id === previous) ? previous : 'main';
+    select.value = targets.some(target => target.id === previous) ? previous : targets[0]?.id || '';
     renderWemosTargetDetails();
 }
 
@@ -990,6 +910,7 @@ async function loadWemosInfo() {
     container.textContent = 'Bilgi alınıyor...';
     try {
         const result = await api.getWemosStatus({ ip: target.ip });
+        if (target.id !== selectedWemosTarget().id) return;
         if (!result.success) throw new Error(result.message || 'Durum alınamadı');
         const st = result.status;
         container.replaceChildren();
@@ -1021,6 +942,7 @@ async function loadWemosInfo() {
             container.appendChild(row);
         });
     } catch (error) {
+        if (target.id !== selectedWemosTarget().id) return;
         container.textContent = `Bilgi alınamadı: ${error.message}`;
     }
 }
@@ -1043,10 +965,6 @@ function updateFpsRing(fps, targetFps = 60) {
     if (ratio >= 0.85) ring.classList.add('fps-good');
     else if (ratio >= 0.60) ring.classList.add('fps-warn');
     else ring.classList.add('fps-bad');
-}
-
-function setIfIdle(element, value) {
-    if (element && value !== undefined && document.activeElement !== element && !isEditingMode) element.value = value;
 }
 
 const captureRetry = document.getElementById('capture-retry');
@@ -1090,7 +1008,7 @@ function renderScreenSharing(capture) {
         linuxAmbilight = true;
         document.querySelector('label[for="fullscreen_max_brightness"]').textContent = 'Ambilight parlaklığı';
         document.getElementById('ambilight-brightness-help').textContent =
-            "Tüm ekran akışlarına uygulanır. Akım tahmini tüm LED'lerin beyaz yanması içindir.";
+            "Seçili Wemos için geçerlidir. Akım tahmini tüm LED'lerin beyaz yanması içindir.";
         document.querySelector('#windows-idle-color > span').textContent = 'GNOME vurgu rengini kullan';
     }
     const capturePanel = document.getElementById('capture-panel');
@@ -1112,7 +1030,7 @@ function renderScreenSharing(capture) {
     paused.classList.toggle('hidden', !reasons.length);
     const normal = (capture.state === 'active' && !reasons.length)
         || (capture.state === 'standby' && capture.fullscreen_available);
-    capturePanel.classList.toggle('hidden', normal);
+    capturePanel.classList.toggle('hidden', normal || !deviceRecords.some(device => device.enabled));
     document.getElementById('wayland-fullscreen-note').classList.toggle('hidden', capture.fullscreen_available);
     enableFullscreenDetection.classList.toggle('hidden', capture.fullscreen_available);
 }
@@ -1120,22 +1038,23 @@ function renderScreenSharing(capture) {
 function updateUI(status) {
     applyMonitorSnapshot(status);
     renderConnection(els, status);
+    if (status.connectivity?.state === 'unconfigured') {
+        const enabled = deviceRecords.filter(device => device.enabled).length;
+        const label = enabled ? enabled + ' etkin cihaz' : deviceRecords.length ? 'Cihazlar pasif' : 'Cihaz ekleyin';
+        els.statusText.textContent = els.connStatus.textContent = label;
+    }
     renderScreenSharing(status.capture);
 
-    const target = JSON.stringify([status.wemos_ip || '', status.wemos_port || 7777]);
+    const selected = selectedWemosTarget();
+    const target = JSON.stringify([selected.id, selected.ip, selected.port]);
     if (target !== connectionTarget) {
         connectionTarget = target;
         connectionTestRequest++;
         document.getElementById('connection-test-details').classList.remove('show');
     }
 
-    if (mainTarget.ip !== (status.wemos_ip || '') || mainTarget.port !== (status.wemos_port || 7777)) {
-        mainTarget = { ip: status.wemos_ip || '', port: status.wemos_port || 7777 };
-        renderWemosTargets();
-    }
-    if (linuxAmbilight) updateMainWemosButton(deviceRecords.find(device => device.id === deviceFormValue('device-id')));
     els.localIp.textContent = status.local_ip || '-';
-    document.getElementById('ov-wemos-ip').textContent = status.wemos_ip ? `${status.wemos_ip}:${status.wemos_port || 7777}` : 'IP bekleniyor';
+    document.getElementById('ov-wemos-ip').textContent = deviceRecords.map(device => device.ip).join(', ') || 'Cihaz ekleyin';
 
     const fps = status.actual_fps ? parseFloat(status.actual_fps) : 0;
     els.fpsVal.textContent = fps.toFixed(0);
@@ -1155,48 +1074,6 @@ function updateUI(status) {
         lastErrorRow.classList.add('hidden');
     }
 
-    if (!isEditingMode) {
-        els.totalLeds.textContent = status.total_leds || '0';
-        if (els.ambTotalLeds) els.ambTotalLeds.textContent = status.total_leds || '0';
-        setIfIdle(els.topLeds, status.top_leds);
-        setIfIdle(els.bottomLeds, status.bottom_leds);
-        setIfIdle(els.leftLeds, status.left_leds);
-        setIfIdle(els.rightLeds, status.right_leds);
-        setIfIdle(els.edgeWidth, status.edge_width);
-        setIfIdle(els.edgeOffset, status.edge_offset);
-        renderEdgePreview(status.top_leds || 0, status.bottom_leds || 0, status.left_leds || 0, status.right_leds || 0);
-
-        if (status.led_monitor_index !== undefined && els.ledMonitorIndex && document.activeElement !== els.ledMonitorIndex) {
-            if (linuxAmbilight && !Array.from(els.ledMonitorIndex.options).some(option => option.value === String(status.led_monitor_index))) {
-                renderMonitorOptions(els.ledMonitorIndex, availableMonitors, status.led_monitor_index, document);
-            } else if (Array.from(els.ledMonitorIndex.options).some(option => option.value === String(status.led_monitor_index))) {
-                els.ledMonitorIndex.value = status.led_monitor_index;
-            }
-        }
-        const monitorName = document.getElementById('ov-monitor-name');
-        if (monitorName && status.led_monitor_index !== undefined) monitorName.textContent = monitorLabel(status.led_monitor_index);
-        const previewMonitor = document.getElementById('pv-monitor');
-        if (previewMonitor && status.led_monitor_index !== undefined) previewMonitor.textContent = `Monitör ${status.led_monitor_index}`;
-    }
-
-    if (status.idle_mode !== undefined && els.idleMode && document.activeElement !== els.idleMode && !isEditingMode) els.idleMode.checked = status.idle_mode;
-    const useSystemColor = linuxAmbilight ? status.idle_use_linux_color : status.idle_use_windows_color;
-    if (useSystemColor !== undefined && els.idleUseWindowsColor && document.activeElement !== els.idleUseWindowsColor && !isEditingMode) {
-        els.idleUseWindowsColor.checked = useSystemColor;
-        if (els.idleColor) els.idleColor.disabled = useSystemColor;
-    }
-    if (status.idle_color !== undefined && els.idleColor && document.activeElement !== els.idleColor && !isEditingMode) els.idleColor.value = status.idle_color;
-    if (status.idle_brightness !== undefined && els.idleBrightness && document.activeElement !== els.idleBrightness && !isEditingMode) {
-        els.idleBrightness.value = status.idle_brightness;
-        if (els.idleBrightnessVal) els.idleBrightnessVal.textContent = status.idle_brightness + '%';
-    }
-    const brightness = linuxAmbilight ? status.linux_brightness : status.fullscreen_max_brightness;
-    if (brightness !== undefined && els.fullscreenMaxBrightness && document.activeElement !== els.fullscreenMaxBrightness
-        && !isEditingMode && linuxBrightnessTimer === null) {
-        els.fullscreenMaxBrightness.value = brightness;
-        if (els.fullscreenMaxBrightnessVal) els.fullscreenMaxBrightnessVal.textContent = brightness;
-    }
-    if (!isEditingMode) updateEstimatedAmper();
     if (status.fps !== undefined && els.targetFps && document.activeElement !== els.targetFps && !isEditingMode) {
         els.targetFps.value = status.fps;
         if (els.targetFpsVal) els.targetFpsVal.textContent = status.fps + ' FPS';
@@ -1219,7 +1096,7 @@ function updateUI(status) {
                 text += '\n' + status.backend_output.join('\n');
             }
         } else if (status.backend_version !== UI_VERSION) {
-            text = `Arka plan hizmeti ${status.backend_version || 'sürüm bildirmeyen eski bir sürüm'}, arayüz ${UI_VERSION}. Büyük olasılıkla tepside kurulu eski LuxEdge çalışıyor; onu kapatın ya da lush_backend.exe dosyasını yeniden derleyin.`;
+            text = `Arka plan hizmeti ${status.backend_version || 'sürüm bildirmeyen eski bir sürüm'}, arayüz ${UI_VERSION}. Büyük olasılıkla tepside kurulu eski LuxEdge çalışıyor; onu kapatıp güncel LuxEdge paketini yeniden başlatın.`;
         }
         warning.classList.toggle('hidden', !text);
         warning.textContent = text;
@@ -1250,7 +1127,7 @@ async function testWemosConnection() {
 
     try {
         const target = typeof selectedWemosTarget === 'function' ? selectedWemosTarget() : undefined;
-        const result = await api.testWemosConnection(target && target.id !== 'main' ? { ip: target.ip, port: target.port } : undefined);
+        const result = await api.testWemosConnection(target?.ip ? { ip: target.ip, port: target.port } : undefined);
         if (request !== connectionTestRequest) return;
         const udpOk = result.udp_ok;
         const httpOk = result.http_ok;
@@ -1276,63 +1153,83 @@ async function testWemosConnection() {
 }
 
 // --- Actions ---
-async function forceScan() {
-    showToast('Ağ taranıyor, birkaç saniye sürebilir', 'info');
-    try {
-        const result = await api.scanNetwork();
-        if (result.found) {
-            if (els.manualIpInput) els.manualIpInput.value = result.ip || '';
-            showToast(result.message || ('Cihaz bulundu: ' + result.ip), 'success');
-            setTimeout(fetchStatus, 500);
-            setTimeout(fetchStatus, 2000);
-            setTimeout(fetchStatus, 5000);
-        } else {
-            showToast('Cihaz bulunamadı. Wemos açık ve aynı ağda olmalı.', 'error');
-        }
-    } catch (e) { showToast('Tarama hatası: zaman aşımı olabilir', 'error'); }
+function renderAmbilightTargets() {
+    const devices = deviceRecords.filter(device => device.role === 'ambilight');
+    const previous = ambilightTarget.value;
+    ambilightTarget.replaceChildren(...devices.map(device => new Option(device.name + ' · ' + device.ip, device.id)));
+    if (devices.some(device => device.id === previous)) ambilightTarget.value = previous;
+    ambilightTarget.disabled = !devices.length;
+    document.getElementById('ambilight-settings').classList.toggle('hidden', !devices.length);
+    document.getElementById('ambilight-empty').classList.toggle('hidden', !!devices.length);
+    if (!autoSaveTimer || previous !== ambilightTarget.value) loadAmbilight();
 }
 
-async function saveConfig(silent = false) {
-    try {
-        const config = {
-            top_leds: parseInt(els.topLeds.value) || 0,
-            bottom_leds: parseInt(els.bottomLeds.value) || 0,
-            left_leds: parseInt(els.leftLeds.value) || 0,
-            right_leds: parseInt(els.rightLeds.value) || 0,
-            edge_width: parseInt(els.edgeWidth.value) || 20,
-            edge_offset: parseInt(els.edgeOffset.value) || 0,
-            idle_mode: Boolean(els.idleMode && els.idleMode.checked),
-            idle_use_windows_color: Boolean(els.idleUseWindowsColor && els.idleUseWindowsColor.checked),
-            idle_color: (els.idleColor && els.idleColor.value) || '#ff0000',
-            idle_brightness: (els.idleBrightness && parseInt(els.idleBrightness.value)) || 50,
-            fullscreen_max_brightness: (els.fullscreenMaxBrightness && parseInt(els.fullscreenMaxBrightness.value)) || 255,
-            fps: (els.targetFps && parseInt(els.targetFps.value)) || 60,
-            wemos_port: mainTarget.port || 7777,
-            led_monitor_index: parseInt(els.ledMonitorIndex?.value) || 1,
-        };
+function loadAmbilight() {
+    loadedDeviceId = ambilightTarget.value;
+    const device = deviceRecords.find(item => item.id === ambilightTarget.value);
+    const settings = device?.ambilight || {};
+    const leds = device?.leds || {};
+    for (const edge of Object.keys(EDGE_LABELS)) els[edge + 'Leds'].value = leds[edge] || 0;
+    els.edgeWidth.value = settings.edge_width ?? 20;
+    els.edgeOffset.value = settings.edge_offset ?? 0;
+    els.idleMode.checked = Boolean(settings.idle_mode);
+    els.idleUseWindowsColor.checked = Boolean(api.runsInBackground ? settings.idle_use_linux_color : settings.idle_use_windows_color);
+    els.idleColor.disabled = els.idleUseWindowsColor.checked;
+    els.idleColor.value = settings.idle_color || '#ff0000';
+    els.idleBrightness.value = settings.idle_brightness ?? 5;
+    els.idleBrightnessVal.textContent = els.idleBrightness.value + '%';
+    useDefaultBrightness = settings.brightness == null;
+    els.fullscreenMaxBrightness.value = settings.brightness ?? 255;
+    els.fullscreenMaxBrightnessVal.textContent = els.fullscreenMaxBrightness.value;
+    const monitor = device?.monitor_index || 1;
+    renderMonitorOptions(els.ledMonitorIndex, availableMonitors, monitor, document);
+    els.ledMonitorIndex._loaded = true;
+    document.getElementById('ov-monitor-name').textContent = device ? monitorLabel(monitor) : '—';
+    document.getElementById('pv-monitor').textContent = device ? 'Monitör ' + monitor : '—';
+    renderEdgePreviewFromInputs();
+    els.totalLeds.textContent = els.ambTotalLeds.textContent;
+}
 
-        if (linuxAmbilight) {
-            delete config.fullscreen_max_brightness;
-            config.idle_use_linux_color = config.idle_use_windows_color;
-            delete config.idle_use_windows_color;
-            config.idle_brightness = Number(els.idleBrightness.value);
-        }
-        const manualIp = els.manualIpInput && els.manualIpInput.value.trim();
-        if (manualIp) config.wemos_ip = manualIp;
-
-        const totalLeds = config.top_leds + config.bottom_leds + config.left_leds + config.right_leds;
-        if (totalLeds > MAX_LED_COUNT) {
-            showToast(`Toplam LED sayısı (${totalLeds}) firmware sınırını (${MAX_LED_COUNT}) aşıyor`, 'error');
-            return;
-        }
-
-        await api.saveConfig(config);
-        if (!silent) showToast('Ayarlar kaydedildi', 'success');
-        setTimeout(fetchStatus, 500);
-    } catch (e) {
-        console.error(e);
-        if (!silent) showToast('Kayıt başarısız', 'error');
+let loadedDeviceId = '';
+ambilightTarget.addEventListener('change', () => {
+    if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        saveConfig(loadedDeviceId);
     }
+    loadAmbilight();
+});
+
+function saveConfig(id = ambilightTarget.value) {
+    autoSaveTimer = null;
+    const device = deviceRecords.find(item => item.id === id);
+    if (!device) return;
+    const leds = Object.fromEntries(Object.keys(EDGE_LABELS).map(edge => [edge, Number(els[edge + 'Leds'].value)]));
+    const ambilight = {
+        ...device.ambilight,
+        edge_width: Number(els.edgeWidth.value), edge_offset: Number(els.edgeOffset.value),
+        idle_mode: els.idleMode.checked, idle_color: els.idleColor.value,
+        idle_brightness: Number(els.idleBrightness.value),
+        [api.runsInBackground ? 'idle_use_linux_color' : 'idle_use_windows_color']: els.idleUseWindowsColor.checked,
+    };
+    if (!useDefaultBrightness) ambilight.brightness = Number(els.fullscreenMaxBrightness.value);
+    const patch = { leds, monitor_index: Number(els.ledMonitorIndex.value) || 1, ambilight };
+    const fps = Number(els.targetFps.value);
+    Object.assign(device, patch);
+    els.totalLeds.textContent = els.ambTotalLeds.textContent;
+    ambilightSave = ambilightSave.then(async () => {
+        const result = await api.updateDevice(device.id, patch);
+        if (!result.success) throw new Error(result.message);
+        const saved = await api.saveConfig({ fps });
+        if (!saved.success) throw new Error(saved.message);
+        deviceValidations.delete(device.id);
+        if (ambilightTarget.value === device.id) {
+            document.getElementById('ov-monitor-name').textContent = monitorLabel(patch.monitor_index);
+            document.getElementById('pv-monitor').textContent = 'Monitör ' + patch.monitor_index;
+        }
+    }).catch(error => {
+        showToast(error.message || 'Kayıt başarısız', 'error');
+        fetchDevices();
+    });
 }
 
 async function restartApp() {
@@ -1377,32 +1274,6 @@ async function resetWemosWifi() {
     } catch (e) { showToast('Hata oluştu', 'error'); }
 }
 
-async function saveManualIp(silent = false) {
-    const ip = els.manualIpInput.value.trim();
-    if (!ip) {
-        if (!silent) showToast('Bir IP adresi girin', 'error');
-        return;
-    }
-    const ipRegex = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/;
-    if (!ipRegex.test(ip)) {
-        if (!silent) showToast('Geçersiz IP biçimi. Örnek: 192.168.1.50', 'error');
-        return;
-    }
-    try {
-        const result = await api.saveConfig({ wemos_ip: ip });
-        if (result.success) {
-            if (!silent) showToast(`IP ${ip} olarak kaydedildi`, 'success');
-            setTimeout(fetchStatus, 1000);
-            setTimeout(fetchStatus, 4000);
-        } else if (!silent) {
-            showToast('Kayıt başarısız: ' + (result.message || ''), 'error');
-        }
-    } catch (e) {
-        if (!silent) showToast('Kayıt hatası oluştu', 'error');
-    }
-}
-
-// --- OTA ---
 async function uploadFirmware() {
     const fileInput = document.getElementById('firmware-file');
     const file = fileInput.files[0];

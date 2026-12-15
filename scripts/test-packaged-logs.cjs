@@ -32,10 +32,10 @@ const packaged = fs.realpathSync(process.argv[2]);
 const executable = linux ? (process.env.LUXEDGE_ELECTRON || '/usr/lib/electron43/electron') : packaged;
 const resources = path.join(path.dirname(packaged), 'resources');
 const valid = linux
-    ? ['main.js', 'preload.js', 'web_ui/index.html'].every(file => fs.existsSync(path.join(packaged, file)))
+    ? ['main.js', 'preload.js', 'web_ui/index.html', 'backend_host.js', 'koffi.node'].every(file => fs.existsSync(path.join(packaged, file)))
         && ['ambilight_pc.py', 'ambilight_pc.pyc'].some(file => fs.existsSync(path.join(packaged, file)))
     : path.basename(packaged).toLowerCase() === 'luxedge.exe'
-        && ['app.asar', 'lush_backend.exe'].every(file => fs.existsSync(path.join(resources, file)));
+        && ['app.asar', 'backend/backend_host.js', 'backend/ambilight_pc.pyc', 'backend/koffi.node'].every(file => fs.existsSync(path.join(resources, file)));
 if (!isInside(root, packaged) || !valid) {
     throw new Error('Choose an unpacked LuxEdge build in the workspace.');
 }
@@ -153,11 +153,18 @@ function respondToDevice(request, response) {
     response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 }
 
+let mockDeviceProxy;
+
 async function launch(port, options = {}) {
     const env = { ...process.env, APPDATA: profile, LOCALAPPDATA: localAppData, USERPROFILE: profile,
         TEMP: temporary, TMP: temporary, LUXEDGE_BACKEND_PORT: String(port),
         NO_PROXY: '127.0.0.1,127.0.0.2,localhost' };
-    if (linux) env.XDG_CONFIG_HOME = path.join(profile, 'xdg-config');
+    if (linux) {
+        env.XDG_CONFIG_HOME = path.join(profile, 'xdg-config');
+        // A loopback HTTP proxy lets the simulated device use an unprivileged port.
+        env.http_proxy = mockDeviceProxy;
+        env.no_proxy = env.NO_PROXY = '127.0.0.1,localhost';
+    }
     delete env.ELECTRON_RUN_AS_NODE;
     electron = await _electron.launch({
         executablePath: executable, args: [
@@ -199,6 +206,11 @@ async function launch(port, options = {}) {
     }, { desktop, live: path.join(desktop, 'live-test'), incident: path.join(desktop, 'incident-test') });
     await page.locator('button[data-page="logs"]').click();
     await page.waitForFunction(async () => (await window.luxedge.getLogs()).available !== false);
+    const status = await page.evaluate(() => window.luxedge.getStatus());
+    const services = await electron.evaluate(({ app }) => app.getAppMetrics()
+        .filter(metric => metric.name === 'LuxEdge Backend').map(metric => metric.pid));
+    assert.deepEqual(services, [status.backend_pid], 'Python API must run inside the Electron utility process');
+    console.log('PASS: Electron utility process owns the Python API', status.backend_pid);
     return page;
 }
 
@@ -295,7 +307,8 @@ async function main() {
     const simulatedHttp = http.createServer(respondToDevice);
     const udp = await reserveUdp();
     try {
-        await listen(simulatedHttp, 80, deviceIp);
+        const devicePort = await listen(simulatedHttp, linux ? 0 : 80, deviceIp);
+        mockDeviceProxy = `http://${deviceIp}:${devicePort}`;
         const reserve = net.createServer();
         const backendPort = await listen(reserve, 0, '127.0.0.1');
         await new Promise(resolve => reserve.close(resolve));
